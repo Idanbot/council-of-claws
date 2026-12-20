@@ -23,41 +23,24 @@ impl SummaryBuilder {
             .redis_reader
             .get_agents_status()
             .await
-            .unwrap_or_default();
+            .map_err(AppError::Redis)?;
         let configured_agents = self
             .redis_reader
-            .get_configured_agents()
+            .get_openclaw_status()
             .await
+            .map_err(AppError::Redis)?
+            .map(|status| status.configured_agents)
             .unwrap_or_default();
-        let queue_summary = self
-            .redis_reader
-            .get_queue_summary()
-            .await
-            .unwrap_or(QueueSummary {
-                pending_critical: 0,
-                pending_high: 0,
-                pending_normal: 0,
-                pending_low: 0,
-                in_progress: 0,
-                reviewing: 0,
-                blocked: 0,
-                completed: 0,
-                failed: 0,
-            });
+        let queue_summary = self.postgres_reader.get_queue_summary().await?;
         let recent_events = self
             .redis_reader
             .get_recent_events()
             .await
-            .unwrap_or_default();
+            .map_err(AppError::Redis)?;
         let redis_health = health::check_redis(&self.redis_reader.connection_manager()).await;
         let postgres_health = health::check_postgres(&self.postgres_reader.pool()).await;
         let system_health = SystemHealth {
             timestamp: chrono::Utc::now().timestamp(),
-            host: crate::models::HostMetrics {
-                cpu_percent: 0.0,
-                memory_percent: 0.0,
-                disk_percent: 0.0,
-            },
             redis: crate::models::ServiceMetrics {
                 status: health::health_status_label(&redis_health.status).to_string(),
                 message: redis_health.message,
@@ -76,11 +59,6 @@ impl SummaryBuilder {
                     "Frontend is checked from the dashboard container, not the backend".to_string(),
                 ),
             },
-            containers: crate::models::ContainerMetrics {
-                running: 0,
-                stopped: 0,
-                unhealthy: 0,
-            },
         };
 
         // Fetch from PostgreSQL
@@ -93,7 +71,12 @@ impl SummaryBuilder {
         let failed_tasks = self.postgres_reader.get_failed_tasks().await?;
         let blocked_tasks = self.postgres_reader.get_blocked_tasks().await?;
 
+        let total_cost_usd =
+            sqlx::query_scalar("SELECT COALESCE(SUM(estimated_cost_usd),0) FROM model_usage")
+                .fetch_one(&self.postgres_reader.pool())
+                .await?;
         Ok(Overview {
+            total_cost_usd,
             system_health,
             active_agents,
             configured_agents,
@@ -106,72 +89,18 @@ impl SummaryBuilder {
     }
 
     pub async fn build_usage_summary(&self) -> Result<UsageSummary, AppError> {
-        let usages = self.postgres_reader.get_model_usage(100).await?;
-
-        let total_tokens: i32 = usages.iter().map(|u| u.total_tokens).sum();
-        let total_cost_usd: f64 = usages.iter().map(|u| u.estimated_cost_usd).sum();
-
-        // Aggregate by agent
-        let mut by_agent_map: std::collections::HashMap<String, (i32, f64)> =
-            std::collections::HashMap::new();
-        for usage in &usages {
-            let entry = by_agent_map
-                .entry(usage.agent_id.clone())
-                .or_insert((0, 0.0));
-            entry.0 += usage.total_tokens;
-            entry.1 += usage.estimated_cost_usd;
-        }
-        let by_agent: Vec<UsageByAgent> = by_agent_map
-            .into_iter()
-            .map(|(agent_id, (tokens, cost))| UsageByAgent {
-                agent_id,
-                tokens,
-                cost_usd: cost,
-            })
-            .collect();
-
-        // Aggregate by model
-        let mut by_model_map: std::collections::HashMap<String, (i32, f64)> =
-            std::collections::HashMap::new();
-        for usage in &usages {
-            let entry = by_model_map
-                .entry(usage.model_name.clone())
-                .or_insert((0, 0.0));
-            entry.0 += usage.total_tokens;
-            entry.1 += usage.estimated_cost_usd;
-        }
-        let by_model: Vec<UsageByModel> = by_model_map
-            .into_iter()
-            .map(|(model_name, (tokens, cost))| UsageByModel {
-                model_name,
-                tokens,
-                cost_usd: cost,
-            })
-            .collect();
-
-        // Simple day aggregation (using created_at dates)
-        let mut by_day_map: std::collections::HashMap<String, (i32, f64)> =
-            std::collections::HashMap::new();
-        for usage in &usages {
-            let day = usage.created_at.format("%Y-%m-%d").to_string();
-            let entry = by_day_map.entry(day).or_insert((0, 0.0));
-            entry.0 += usage.total_tokens;
-            entry.1 += usage.estimated_cost_usd;
-        }
-        let by_day: Vec<UsageByDay> = by_day_map
-            .into_iter()
-            .map(|(day, (tokens, cost))| UsageByDay {
-                day,
-                tokens,
-                cost_usd: cost,
-            })
-            .collect();
-
+        let by_day: Vec<UsageByDay> = sqlx::query_as(
+            "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+             SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost_usd
+             FROM model_usage GROUP BY day ORDER BY day",
+        )
+        .fetch_all(&self.postgres_reader.pool())
+        .await?;
         Ok(UsageSummary {
-            total_tokens,
-            total_cost_usd,
-            by_agent,
-            by_model,
+            total_tokens: by_day.iter().map(|row| row.tokens).sum(),
+            total_cost_usd: by_day.iter().map(|row| row.cost_usd).sum(),
+            by_agent: self.postgres_reader.usage_by_agent().await?,
+            by_model: self.postgres_reader.usage_by_model().await?,
             by_day,
         })
     }

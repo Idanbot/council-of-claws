@@ -1,54 +1,25 @@
-## syntax=docker/dockerfile:1.7
-
-# Stage 1: Recipes & Plan
-FROM rust:1.89-alpine3.21 AS builder
-
+# syntax=docker/dockerfile:1.7
+FROM rust:1.95-alpine3.23 AS builder
 WORKDIR /app
-RUN apk add --no-cache musl-dev pkgconfig openssl-dev openssl-libs-static
-
-# Use sparse registry for faster updates
-ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+RUN apk add --no-cache musl-dev
 ENV CARGO_TARGET_DIR=/target
 
-# Copy only dependency-related files first
-COPY Cargo.toml Cargo.lock /app/
-
-# Build dummy project to cache dependencies
-RUN mkdir -p /app/src \
-    && echo "fn main() {}" > /app/src/main.rs
-
+COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target \
-    cargo build --release
+    mkdir src && echo 'fn main() {}' >src/main.rs && cargo build --locked --release
 
-# Copy real source code
-COPY src /app/src
-COPY migrations /app/migrations
-
-# Ensure the real main.rs is newer than the dummy one to force rebuild
-RUN touch src/main.rs
-
-# Build real project
+COPY src ./src
+COPY migrations ./migrations
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/target \
-    cargo build --release \
-    && cp /target/release/council-backend /app/council-backend
+    touch src/main.rs && cargo build --locked --release && cp /target/release/council-backend /app/
 
-# Stage 2: Final Runtime Image
-FROM alpine:3.21
-
+FROM alpine:3.23
 WORKDIR /app
-RUN apk add --no-cache ca-certificates
-
-# Copy binary from builder
-COPY --from=builder /app/council-backend /usr/local/bin/council-backend
-
-# Create logs and data directory with broad permissions to support different UIDs
-RUN mkdir logs data && chmod 777 logs data
-
-# Set environment variables for runtime
-ENV APP_PORT=8080
-ENV LOG_LEVEL=info
-
+# Custom Compose UIDs need traversal to reach the private bind mounts inside data.
+RUN apk add --no-cache ca-certificates && mkdir logs data && chown 1000:1000 logs data && chmod 750 logs && chmod 751 data
+COPY --from=builder /app/council-backend /usr/local/bin/
+USER 1000:1000
 EXPOSE 8080
 CMD ["/usr/local/bin/council-backend"]

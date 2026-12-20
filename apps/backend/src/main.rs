@@ -1,6 +1,7 @@
 mod audit;
 mod config;
 mod health;
+mod migrations;
 mod models;
 mod obsidian_writer;
 mod openclaw;
@@ -13,10 +14,7 @@ mod websocket_hub;
 use audit::AuditService;
 use config::Config;
 use metrics_exporter_prometheus::PrometheusBuilder;
-use models::{
-    AppError, ConfiguredAgent, ContainerMetrics, DashboardEvent, HostMetrics, ServiceMetrics,
-    SystemHealth, Task,
-};
+use models::{AppError, Task};
 use obsidian_writer::ObsidianWriter;
 use openclaw::OpenClawReader;
 use postgres_reader::PostgresReader;
@@ -24,8 +22,8 @@ use redis::AsyncCommands;
 use redis_reader::RedisReader;
 use routes::{create_routes, AppState};
 use sqlx::postgres::PgPoolOptions;
-use std::fs;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use summary_builder::SummaryBuilder;
 use tokio::time::{self, Duration};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -57,7 +55,7 @@ impl TaskPriorityOrchestrator {
     async fn orchestrate(&self) -> Result<(), AppError> {
         // 1. Fetch pending tasks sorted by priority and age
         let tasks = sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason
+            "SELECT *
              FROM tasks
              WHERE status = 'pending'
              ORDER BY
@@ -69,7 +67,7 @@ impl TaskPriorityOrchestrator {
                     ELSE 4
                 END ASC,
                 created_at ASC
-             LIMIT 10"
+             LIMIT 10",
         )
         .fetch_all(&self.postgres_reader.pool())
         .await
@@ -100,13 +98,20 @@ impl TaskPriorityOrchestrator {
 #[tokio::main]
 async fn main() {
     // Load configuration
-    let config = Config::from_env();
+    dotenvy::dotenv().ok();
+    let config = Arc::new(Config::from_env());
 
     // Initialize logging
-    fs::create_dir_all("logs").expect("failed to create backend log directory");
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.log_level.clone()));
-    let file_appender = tracing_appender::rolling::daily("logs", "backend.log");
+    let env_filter = EnvFilter::new(&config.log_level);
+    let log_path = &config.backend_log_path;
+    let file_appender = tracing_appender::rolling::daily(
+        log_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(".")),
+        log_path
+            .file_name()
+            .expect("BACKEND_LOG_PATH must include a filename"),
+    );
     let (non_blocking, _file_guard) = tracing_appender::non_blocking(file_appender);
 
     tracing_subscriber::registry()
@@ -125,11 +130,10 @@ async fn main() {
 
     tracing::info!("starting council-backend");
     tracing::info!(
-        "config: app_port={}, redis_url={}, timezone={}, openclaw_state_path={}",
+        "config: app_port={}, timezone={}, openclaw_state_path={}",
         config.app_port,
-        config.redis_url,
         config.timezone,
-        config.openclaw_state_path
+        config.openclaw_state_path.display()
     );
 
     // Connect to Redis
@@ -163,24 +167,30 @@ async fn main() {
         .expect("Failed to connect to PostgreSQL");
 
     // Run migrations
-    sqlx::migrate!("./migrations")
-        .run(&pg_pool)
+    migrations::run(&pg_pool)
         .await
         .expect("Failed to run database migrations");
 
     tracing::info!("PostgreSQL database connected and migrations applied");
 
     // Create domain readers
-    let redis_reader = RedisReader::new(redis_manager.clone());
+    let redis_reader = RedisReader::new(redis_manager.clone(), config.heartbeat_ttl);
     let postgres_reader = PostgresReader::new(pg_pool.clone());
     let summary_builder = SummaryBuilder::new(redis_reader.clone(), postgres_reader.clone());
     let openclaw_reader = OpenClawReader::new(config.openclaw_state_path.clone());
     let ws_hub = WsHub::new();
-    let audit_service = AuditService::new(pg_pool.clone(), redis_manager.clone(), ws_hub.clone());
-    let obsidian_writer = ObsidianWriter::new();
+    let (audit_service, audit_worker) =
+        AuditService::new(pg_pool.clone(), redis_manager.clone(), ws_hub.clone());
+    let obsidian_writer = ObsidianWriter::new(config.vault_path.clone(), &config.vault_name);
 
     // Create app state
     let state = AppState {
+        config: config.clone(),
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client"),
         redis_reader,
         postgres_reader,
         summary_builder,
@@ -214,7 +224,7 @@ async fn main() {
     }
 
     let cache_state = state.clone();
-    tokio::spawn(async move {
+    let cache_worker = tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_secs(30));
         interval.tick().await;
 
@@ -232,7 +242,7 @@ async fn main() {
     // Start priority orchestrator
     let orchestrator =
         TaskPriorityOrchestrator::new(state.postgres_reader.clone(), state.ws_hub.clone());
-    tokio::spawn(async move {
+    let priority_worker = tokio::spawn(async move {
         orchestrator.run().await;
     });
 
@@ -244,12 +254,36 @@ async fn main() {
         .await
         .expect("failed to bind backend listener");
 
-    axum::serve(listener, router)
-        .await
-        .expect("backend server error");
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    cache_worker.abort();
+    priority_worker.abort();
+    drop(state);
+    // Dropping the last sender closes the channel after all queued events are consumed.
+    audit_worker.await.expect("audit worker failed");
+    tracing::info!("audit queue drained");
+    result.expect("backend server error");
 }
 
-async fn refresh_dashboard_cache(state: &AppState) -> Result<(), String> {
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c()
+        .await
+        .expect("install Ctrl-C handler");
+    tracing::info!("stopping HTTP server");
+}
+
+pub(crate) async fn refresh_dashboard_cache(state: &AppState) -> Result<(), String> {
     let mut conn = state.redis_reader.connection_manager();
     let previous_openclaw_status = state
         .redis_reader
@@ -258,58 +292,22 @@ async fn refresh_dashboard_cache(state: &AppState) -> Result<(), String> {
         .ok()
         .flatten();
 
-    let redis_health = health::check_redis(&state.redis_reader.connection_manager()).await;
-    let postgres_health = health::check_postgres(&state.postgres_reader.pool()).await;
-    let system_health = SystemHealth {
-        timestamp: chrono::Utc::now().timestamp(),
-        host: HostMetrics {
-            cpu_percent: 0.0,
-            memory_percent: 0.0,
-            disk_percent: 0.0,
-        },
-        redis: ServiceMetrics {
-            status: health::health_status_label(&redis_health.status).to_string(),
-            message: redis_health.message,
-        },
-        postgres: ServiceMetrics {
-            status: health::health_status_label(&postgres_health.status).to_string(),
-            message: postgres_health.message,
-        },
-        backend: ServiceMetrics {
-            status: "ok".to_string(),
-            message: Some("Backend router active".to_string()),
-        },
-        frontend: ServiceMetrics {
-            status: "unknown".to_string(),
-            message: Some(
-                "Frontend is checked from the dashboard container, not the backend".to_string(),
-            ),
-        },
-        containers: ContainerMetrics {
-            running: 0,
-            stopped: 0,
-            unhealthy: 0,
-        },
-    };
-    let _: redis::RedisResult<()> = conn
-        .set(
-            "dash:system:health",
-            serde_json::to_string(&system_health).map_err(|e| e.to_string())?,
-        )
-        .await;
-
-    let openclaw_status = state.openclaw_reader.read_status().await;
+    let openclaw_status = state
+        .openclaw_reader
+        .read_status()
+        .await
+        .map_err(|e| e.to_string())?;
     let inserted_snapshot = state
         .postgres_reader
         .persist_openclaw_snapshot(&openclaw_status)
         .await
         .map_err(|e| e.to_string())?;
-    let _: redis::RedisResult<()> = conn
-        .set(
-            "dash:openclaw:status",
-            serde_json::to_string(&openclaw_status).map_err(|e| e.to_string())?,
-        )
-        .await;
+    conn.set::<_, _, ()>(
+        "dash:openclaw:status",
+        serde_json::to_string(&openclaw_status).map_err(|e| e.to_string())?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let should_broadcast_snapshot = previous_openclaw_status
         .as_ref()
@@ -323,40 +321,6 @@ async fn refresh_dashboard_cache(state: &AppState) -> Result<(), String> {
             "issues_count": openclaw_status.issues.len(),
             "invalid_model_ref_count": openclaw_status.invalid_model_refs.len(),
         }));
-    }
-
-    let configured_agents_value: Vec<ConfiguredAgent> = openclaw_status.configured_agents.clone();
-    let _: redis::RedisResult<()> = conn
-        .set(
-            "dash:agents:configured",
-            serde_json::json!({ "agents": configured_agents_value }).to_string(),
-        )
-        .await;
-
-    let queue_summary = state
-        .postgres_reader
-        .get_queue_summary()
-        .await
-        .map_err(|e| e.to_string())?;
-    state.redis_reader.set_queue_summary(&queue_summary).await?;
-
-    let existing_events: Option<String> = conn
-        .get::<_, Option<String>>("dash:events:recent")
-        .await
-        .map_err(|e| e.to_string())?;
-    if existing_events.is_none() {
-        let boot_event = DashboardEvent {
-            level: crate::models::EventLevel::Info,
-            summary: "Dashboard cache primed; waiting for live events".to_string(),
-            stream_connection: "bootstrap".to_string(),
-            timestamp: chrono::Utc::now().timestamp(),
-        };
-        let _: redis::RedisResult<()> = conn
-            .set(
-                "dash:events:recent",
-                serde_json::json!({ "events": [boot_event] }).to_string(),
-            )
-            .await;
     }
 
     Ok(())

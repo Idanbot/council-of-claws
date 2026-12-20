@@ -1,7 +1,6 @@
 use crate::models::AuditOperation;
 use crate::websocket_hub::WsHub;
 use redis::aio::ConnectionManager;
-use redis::AsyncCommands;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -25,16 +24,20 @@ pub struct AuditEventTask {
 }
 
 impl AuditService {
-    pub fn new(pool: PgPool, redis: ConnectionManager, ws_hub: WsHub) -> Self {
+    pub fn new(
+        pool: PgPool,
+        redis: ConnectionManager,
+        ws_hub: WsHub,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::channel::<AuditEventTask>(1024);
 
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
             while let Some(task) = rx.recv().await {
                 Self::process_log(&pool, &redis, &ws_hub, task).await;
             }
         });
 
-        AuditService { tx }
+        (AuditService { tx }, worker)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -98,7 +101,6 @@ impl AuditService {
             tracing::error!("Failed to write audit event to SQL: {}", e);
         }
 
-        // 2. Broadcast to WebSockets
         let event_payload = json!({
             "event_type": "audit",
             "id": id,
@@ -114,47 +116,27 @@ impl AuditService {
             "timestamp": chrono::Utc::now().timestamp(),
             "created_at": chrono::Utc::now()
         });
-        ws_hub.broadcast(event_payload.clone());
-
-        // 3. Push to Redis Stream for durability/replay
-        let mut conn = redis.clone();
-        let _: redis::RedisResult<()> = conn
-            .xadd(
-                "coc:events:audit",
-                "*",
-                &[("data", event_payload.to_string())],
-            )
+        let payload = event_payload.to_string();
+        let result = redis::pipe()
+            .atomic()
+            .cmd("XADD")
+            .arg("coc:events:audit")
+            .arg("MAXLEN")
+            .arg("~")
+            .arg(10000)
+            .arg("*")
+            .arg("data")
+            .arg(&payload)
+            .ignore()
+            .lpush("dash:events:feed", &payload)
+            .ignore()
+            .ltrim("dash:events:feed", 0, 24)
+            .ignore()
+            .query_async::<()>(&mut redis.clone())
             .await;
-
-        let mut recent_events: Vec<serde_json::Value> = conn
-            .get::<_, Option<String>>("dash:events:recent")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
-            .and_then(|json| {
-                json.get("events")
-                    .and_then(|items| items.as_array())
-                    .cloned()
-            })
-            .unwrap_or_default();
-
-        recent_events.insert(
-            0,
-            json!({
-                "level": if task.allowed { "info" } else { "error" },
-                "summary": task.reason.as_deref().unwrap_or("audit event"),
-                "stream_connection": "audit",
-                "timestamp": chrono::Utc::now().timestamp(),
-            }),
-        );
-        recent_events.truncate(25);
-
-        let _: redis::RedisResult<()> = conn
-            .set(
-                "dash:events:recent",
-                json!({ "events": recent_events }).to_string(),
-            )
-            .await;
+        if let Err(error) = result {
+            tracing::error!(%error, %id, "could not publish Redis audit event");
+        }
+        ws_hub.broadcast(event_payload);
     }
 }

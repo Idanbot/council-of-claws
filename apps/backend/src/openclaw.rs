@@ -30,8 +30,7 @@ impl OpenClawReader {
         }
     }
 
-    pub fn discover_skills(&self) -> Vec<SkillDefinition> {
-        let skills_root = PathBuf::from("/app/.agents/skills");
+    pub fn discover_skills(&self, skills_root: PathBuf) -> Vec<SkillDefinition> {
         let mut discovered = Vec::new();
 
         if !skills_root.exists() {
@@ -88,14 +87,25 @@ impl OpenClawReader {
         (name, desc)
     }
 
-    pub fn read_raw_config(&self) -> Result<String, AppError> {
-        let config_path = self.state_path.join("config/openclaw.json5");
-        fs::read_to_string(&config_path).map_err(|e| AppError::Internal(e.to_string()))
+    pub async fn read_raw_config(&self) -> Result<String, AppError> {
+        Ok(tokio::fs::read_to_string(self.state_path.join("config/openclaw.json5")).await?)
     }
 
-    pub fn update_raw_config(&self, content: &str) -> Result<(), AppError> {
-        let config_path = self.state_path.join("config/openclaw.json5");
-        fs::write(&config_path, content).map_err(|e| AppError::Internal(e.to_string()))
+    pub async fn update_raw_config(&self, content: String) -> Result<(), AppError> {
+        let dir = self.state_path.join("config");
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            use std::io::Write;
+            json5::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+                .map_err(|_| AppError::BadRequest("expected a valid JSON5 config object".into()))?;
+            // Same directory ensures the rename is atomic on the mounted filesystem.
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+            tmp.write_all(content.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(dir.join("openclaw.json5"))
+                .map_err(|e| e.error)?;
+            Ok(())
+        })
+        .await?
     }
 
     pub async fn clear_cache(&self) {
@@ -103,28 +113,18 @@ impl OpenClawReader {
         *cache = None;
     }
 
-    pub async fn read_status(&self) -> OpenClawStatus {
-        // 1. Check in-memory cache
-        {
-            let cache = self.cache.read().await;
-            if let Some((cached_at, status)) = cache.as_ref() {
-                let age = Utc::now().signed_duration_since(*cached_at).num_seconds();
-                if age < CACHE_TTL_SECONDS {
-                    return status.clone();
-                }
+    pub async fn read_status(&self) -> Result<OpenClawStatus, AppError> {
+        // Serialize a cache miss with invalidation so an older scan cannot win after a save.
+        let mut cache = self.cache.write().await;
+        if let Some((cached_at, status)) = cache.as_ref() {
+            if Utc::now().signed_duration_since(*cached_at).num_seconds() < CACHE_TTL_SECONDS {
+                return Ok(status.clone());
             }
         }
-
-        // 2. Cache miss or expired, scan disk
-        let status = self.scan_disk();
-
-        // 3. Update cache
-        {
-            let mut cache = self.cache.write().await;
-            *cache = Some((Utc::now(), status.clone()));
-        }
-
-        status
+        let reader = self.clone();
+        let status = tokio::task::spawn_blocking(move || reader.scan_disk()).await?;
+        *cache = Some((Utc::now(), status.clone()));
+        Ok(status)
     }
 
     fn scan_disk(&self) -> OpenClawStatus {
@@ -817,8 +817,8 @@ mod tests {
         .unwrap();
 
         let reader = OpenClawReader::new(&temp_root);
-        let first = reader.read_status().await;
-        let second = reader.read_status().await;
+        let first = reader.read_status().await.unwrap();
+        let second = reader.read_status().await.unwrap();
 
         assert_eq!(first.snapshot_fingerprint, second.snapshot_fingerprint);
         assert_eq!(first.schema_version, OPENCLAW_STATUS_SCHEMA_VERSION);
@@ -837,7 +837,7 @@ mod tests {
         // Initially empty but we can manually set cache if we had access,
         // or just verify it doesn't crash and returns a status.
         reader.clear_cache().await;
-        let _ = reader.read_status().await;
+        let _ = reader.read_status().await.unwrap();
 
         let _ = fs::remove_dir_all(temp_root);
     }

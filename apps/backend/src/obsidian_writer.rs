@@ -1,20 +1,20 @@
 use crate::models::{Mission, Task, TaskStatus};
 use chrono::{DateTime, Utc};
-use std::env;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::path::PathBuf;
 use tokio::fs;
 
 #[derive(Clone)]
 pub struct ObsidianWriter {
     vault_path: PathBuf,
+    vault_name: String,
 }
 
 impl ObsidianWriter {
-    pub fn new() -> Self {
-        let vault_path =
-            env::var("OBSIDIAN_VAULT_PATH").unwrap_or_else(|_| "./data/obsidian".to_string());
-        ObsidianWriter {
-            vault_path: PathBuf::from(vault_path),
+    pub fn new(vault_path: PathBuf, vault_name: &str) -> Self {
+        Self {
+            vault_path,
+            vault_name: utf8_percent_encode(vault_name, NON_ALPHANUMERIC).to_string(),
         }
     }
 
@@ -55,7 +55,7 @@ impl ObsidianWriter {
             format_local_ts(task.created_at),
             format_local_ts(task.updated_at),
             mission_link,
-            task.blocked_reason.as_deref().unwrap_or("No description provided"),
+            task.description.as_deref().unwrap_or("No description provided"),
         );
 
         fs::write(&file_path, content)
@@ -63,7 +63,8 @@ impl ObsidianWriter {
             .map_err(|e| format!("failed to write task summary file: {e}"))?;
 
         Ok(format!(
-            "obsidian://open?vault=vault_name&file={}",
+            "obsidian://open?vault={}&file={}",
+            self.vault_name,
             task_rel_path.replace(' ', "%20")
         ))
     }
@@ -139,7 +140,7 @@ impl ObsidianWriter {
         };
 
         let content = format!(
-            "# Mission: {}\n\nStatus: **CLOSED**  \nMission ID: `{}`  \nRoot Task ID: `{}`  \nCreated: {}  \nClosed: {}  \nCreated by: {}  \nClosed by: director  \n\n## Summary\n\n{}\n\n## Subtasks\n\n| Task | Title | Assigned To | Status | Started | Completed | Duration |\n|---------|-------|-------------|--------|---------|-----------|----------|\n{}\n## Timeline\n\n- **{}**: Mission created by {}\n- **{}**: First subtask started\n- **{}**: Final subtask completed\n- **{}**: Mission closed by director\n\n## Completion Summary\n\n- **Total subtasks**: {}\n- **Completed**: {}\n- **Failed**: {}\n- **Cancelled**: {}\n- **Success rate**: {:.1}%\n\n## Notes\n\n{}\n\n## Audit Trail\n\nAll subtask operations are logged. See individual task records for detailed audit history.\n",
+            "# Mission: {}\n\nStatus: **CLOSED**  \nMission ID: `{}`  \nRoot Task ID: `{}`  \nCreated: {}  \nClosed: {}  \nCreated by: {}  \nClosed by: {closer}  \n\n## Summary\n\n{}\n\n## Subtasks\n\n| Task | Title | Assigned To | Status | Started | Completed | Duration |\n|---------|-------|-------------|--------|---------|-----------|----------|\n{}\n## Timeline\n\n- **{}**: Mission created by {}\n- **{}**: First subtask started\n- **{}**: Final subtask completed\n- **{}**: Mission closed by {closer}\n\n## Completion Summary\n\n- **Total subtasks**: {}\n- **Completed**: {}\n- **Failed**: {}\n- **Cancelled**: {}\n- **Success rate**: {:.1}%\n\n## Notes\n\n{}\n\n## Audit Trail\n\nAll subtask operations are logged. See individual task records for detailed audit history.\n",
             mission.title,
             mission.id,
             mission.root_task_id,
@@ -159,6 +160,7 @@ impl ObsidianWriter {
             cancelled,
             success_rate,
             notes.unwrap_or("No closing notes"),
+            closer = mission.closed_by_agent.as_deref().unwrap_or("unknown"),
         );
 
         fs::write(&file_path, content)
@@ -166,7 +168,8 @@ impl ObsidianWriter {
             .map_err(|e| format!("failed to write mission summary file: {e}"))?;
 
         Ok(format!(
-            "obsidian://open?vault=vault_name&file={}",
+            "obsidian://open?vault={}&file={}",
+            self.vault_name,
             mission_rel_path.replace(' ', "%20")
         ))
     }

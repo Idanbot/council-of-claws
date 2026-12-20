@@ -1,6 +1,5 @@
 use crate::models::*;
-use chrono::Utc;
-use sqlx::{types::Json, PgPool};
+use sqlx::{types::Json, PgConnection, PgPool};
 
 #[derive(Clone)]
 pub struct PostgresReader {
@@ -17,110 +16,120 @@ impl PostgresReader {
     }
 
     pub async fn get_tasks(&self, limit: usize, offset: usize) -> Result<Vec<Task>, AppError> {
-        sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason FROM tasks ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-        )
-        .bind(limit as i64)
-        .bind(offset as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        sqlx::query_as::<_, Task>("SELECT * FROM tasks ORDER BY created_at DESC LIMIT $1 OFFSET $2")
+            .bind(limit as i64)
+            .bind(offset as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     pub async fn get_task(&self, id: &str) -> Result<Option<Task>, AppError> {
-        sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason FROM tasks WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
     }
 
     pub async fn create_task(
         &self,
-        title: &str,
-        description: &str,
-        priority: TaskPriority,
-        owner_agent: &str,
-        created_by_agent: &str,
-        mission_id: Option<&str>,
-    ) -> Result<(String, chrono::DateTime<Utc>), AppError> {
-        let task_id = format!("task-{}", uuid::Uuid::new_v4());
-        let now = Utc::now();
+        request: &TaskCreateRequest,
+        actor: &str,
+    ) -> Result<Task, AppError> {
+        let mut tx = self.pool.begin().await?;
+        // Serialize subtask creation with close, including the zero-subtask case.
+        if let Some(id) = &request.mission_id {
+            Self::lock_active_mission(&mut tx, id).await?;
+        }
+        let task = Self::insert_task(&mut tx, request, actor, TaskStatus::Pending).await?;
+        tx.commit().await?;
+        Ok(task)
+    }
 
-        sqlx::query(
-            "INSERT INTO tasks (id, title, description, priority, status, owner_agent, mission_id, created_by_agent, started_at, completed_at, created_at, updated_at, blocked_reason)
-             VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, NULL, $8, $8, NULL)",
+    async fn insert_task(
+        conn: &mut PgConnection,
+        request: &TaskCreateRequest,
+        actor: &str,
+        status: TaskStatus,
+    ) -> Result<Task, AppError> {
+        let task: Task = sqlx::query_as(
+            "INSERT INTO tasks (id, title, description, priority, status, owner_agent, mission_id,
+                created_by_agent, started_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $5 = 'in_progress' THEN NOW() END, NOW(), NOW())
+             RETURNING *"
+        ).bind(format!("task-{}", uuid::Uuid::new_v4()))
+        .bind(&request.title).bind(&request.description).bind(&request.priority).bind(status)
+        .bind(&request.target_agent_id).bind(&request.mission_id).bind(actor)
+        .fetch_one(&mut *conn).await?;
+        Self::task_event(
+            conn,
+            &task.id,
+            "created",
+            &format!("Task created: {}", task.title),
         )
-        .bind(&task_id)
-        .bind(title)
-        .bind(description)
-        .bind(&priority)
-        .bind(owner_agent)
-        .bind(mission_id)
-        .bind(created_by_agent)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .await?;
+        Ok(task)
+    }
 
-        let event_id = format!("evt-{}", uuid::Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO task_events (id, task_id, event_type, summary, created_at) VALUES ($1, $2, 'created', $3, $4)",
-        )
-        .bind(event_id)
-        .bind(&task_id)
-        .bind(format!("Task created: {}", title))
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok((task_id, now))
+    async fn task_event(
+        conn: &mut PgConnection,
+        id: &str,
+        event: &str,
+        summary: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query("INSERT INTO task_events (id, task_id, event_type, summary, created_at) VALUES ($1,$2,$3,$4,NOW())")
+            .bind(format!("evt-{}", uuid::Uuid::new_v4())).bind(id).bind(event).bind(summary)
+            .execute(conn).await?;
+        Ok(())
     }
 
     pub async fn create_mission(
         &self,
         title: &str,
         description: &str,
-        created_by_agent: &str,
-    ) -> Result<(String, String, chrono::DateTime<Utc>), AppError> {
+        actor: &str,
+    ) -> Result<Mission, AppError> {
+        let mut tx = self.pool.begin().await?;
         let mission_id = format!("mission-{}", uuid::Uuid::new_v4());
-        let (root_task_id, created_at) = self
-            .create_task(
-                &format!("Mission Root: {}", title),
-                description,
-                TaskPriority::High,
-                created_by_agent,
-                created_by_agent,
-                Some(&mission_id),
-            )
-            .await?;
-
-        sqlx::query(
-            "INSERT INTO missions (id, root_task_id, title, description, status, created_by_agent, closed_by_agent, created_at, closed_at)
-             VALUES ($1, $2, $3, $4, 'active', $5, NULL, $6, NULL)",
+        let root = Self::insert_task(
+            &mut tx,
+            &TaskCreateRequest {
+                title: format!("Mission Root: {title}"),
+                description: description.to_owned(),
+                priority: TaskPriority::High,
+                target_agent_id: actor.to_owned(),
+                mission_id: Some(mission_id.clone()),
+            },
+            actor,
+            TaskStatus::InProgress,
         )
-        .bind(&mission_id)
-        .bind(&root_task_id)
-        .bind(title)
-        .bind(description)
-        .bind(created_by_agent)
-        .bind(created_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok((mission_id, root_task_id, created_at))
+        .await?;
+        let mission = sqlx::query_as(
+            "INSERT INTO missions (id, root_task_id, title, description, status, created_by_agent, created_at)
+             VALUES ($1,$2,$3,$4,'active',$5,NOW()) RETURNING *"
+        ).bind(mission_id).bind(root.id).bind(title).bind(description).bind(actor)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(mission)
     }
 
-    pub async fn get_mission(&self, mission_id: &str) -> Result<Option<Mission>, AppError> {
-        sqlx::query_as::<_, Mission>("SELECT * FROM missions WHERE id = $1")
-            .bind(mission_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))
+    pub async fn lock_active_mission(
+        conn: &mut PgConnection,
+        id: &str,
+    ) -> Result<Mission, AppError> {
+        let mission: Mission = sqlx::query_as("SELECT * FROM missions WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(|| AppError::NotFound("mission not found".into()))?;
+        if mission.status != MissionStatus::Active {
+            return Err(AppError::Conflict(
+                "MISSION_CLOSED",
+                "mission already closed".into(),
+            ));
+        }
+        Ok(mission)
     }
 
     pub async fn get_all_missions(&self) -> Result<Vec<Mission>, AppError> {
@@ -131,65 +140,111 @@ impl PostgresReader {
     }
 
     pub async fn get_mission_subtasks(
-        &self,
-        mission_id: &str,
-        root_task_id: &str,
+        conn: &mut PgConnection,
+        mission: &Mission,
     ) -> Result<Vec<Task>, AppError> {
-        sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason
-             FROM tasks
-             WHERE mission_id = $1 AND id != $2
-             ORDER BY created_at ASC",
+        Ok(sqlx::query_as(
+            "SELECT * FROM tasks WHERE mission_id = $1 AND id != $2 ORDER BY created_at FOR UPDATE",
         )
-        .bind(mission_id)
-        .bind(root_task_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        .bind(&mission.id)
+        .bind(&mission.root_task_id)
+        .fetch_all(conn)
+        .await?)
     }
 
     pub async fn close_mission(
-        &self,
-        mission_id: &str,
-        closed_by_agent: &str,
-    ) -> Result<chrono::DateTime<Utc>, AppError> {
-        let closed_at = Utc::now();
-        sqlx::query(
-            "UPDATE missions SET status = 'closed', closed_by_agent = $1, closed_at = $2 WHERE id = $3",
+        conn: &mut PgConnection,
+        mission: &Mission,
+        actor: &str,
+    ) -> Result<Mission, AppError> {
+        let closed = sqlx::query_as(
+            "UPDATE missions SET status = 'closed', closed_by_agent = $1, closed_at = NOW()
+                WHERE id = $2 AND status = 'active' RETURNING *",
         )
-        .bind(closed_by_agent)
-        .bind(closed_at)
-        .bind(mission_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(closed_at)
+        .bind(actor)
+        .bind(&mission.id)
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::query("UPDATE tasks SET status = 'completed', updated_at = NOW(), completed_at = NOW() WHERE id = $1")
+            .bind(&mission.root_task_id).execute(&mut *conn).await?;
+        Self::task_event(conn, &mission.root_task_id, "completed", "Mission closed").await?;
+        Ok(closed)
     }
 
-    pub async fn get_agents_runs(&self, limit: usize) -> Result<Vec<AgentRun>, AppError> {
-        sqlx::query_as::<_, AgentRun>(
-            "SELECT id, agent_id, task_id, model_name, status, started_at, ended_at FROM agent_runs ORDER BY started_at DESC LIMIT $1",
+    pub async fn get_agent_runs(&self, agent_id: &str) -> Result<Vec<AgentRun>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM agent_runs WHERE agent_id = $1 ORDER BY started_at DESC LIMIT 10",
         )
-        .bind(limit as i64)
+        .bind(agent_id)
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        .await?)
     }
 
-    pub async fn get_model_usage(&self, limit: usize) -> Result<Vec<ModelUsage>, AppError> {
-        sqlx::query_as::<_, ModelUsage>(
-            "SELECT id, agent_id, model_name, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, created_at FROM model_usage ORDER BY created_at DESC LIMIT $1",
+    pub async fn get_task_runs(&self, task_id: &str) -> Result<Vec<AgentRun>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM agent_runs WHERE task_id = $1 ORDER BY started_at DESC LIMIT 10",
         )
-        .bind(limit as i64)
+        .bind(task_id)
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))
+        .await?)
+    }
+
+    pub async fn get_model_usage(&self, agent_id: &str) -> Result<Vec<ModelUsage>, AppError> {
+        Ok(sqlx::query_as("SELECT id, agent_id, model_name, prompt_tokens, completion_tokens, total_tokens,
+            estimated_cost_usd, latency_ms, created_at FROM model_usage WHERE agent_id = $1 ORDER BY created_at DESC LIMIT 10")
+            .bind(agent_id).fetch_all(&self.pool).await?)
+    }
+
+    pub async fn usage_by_agent(&self) -> Result<Vec<UsageByAgent>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT agent_id, SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost_usd
+            FROM model_usage GROUP BY agent_id ORDER BY tokens DESC, agent_id",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn usage_by_model(&self) -> Result<Vec<UsageByModel>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT model_name, SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost_usd
+            FROM model_usage GROUP BY model_name ORDER BY tokens DESC, model_name",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn analytics(&self) -> Result<AnalyticsSummary, AppError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let providers = sqlx::query_as(
+            "SELECT split_part(model_name, '/', 1) AS provider,
+                    COALESCE(AVG(latency_ms), 0)::float8 AS avg_latency_ms,
+                    SUM(estimated_cost_usd) AS total_cost_usd, SUM(total_tokens) AS total_tokens
+             FROM model_usage WHERE created_at BETWEEN NOW() - INTERVAL '24 hours' AND NOW()
+             GROUP BY provider ORDER BY provider",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let hourly_usage = sqlx::query_as(
+            "SELECT date_trunc('hour', created_at, 'UTC') AS timestamp,
+                    SUM(total_tokens) AS tokens, SUM(estimated_cost_usd) AS cost_usd
+             FROM model_usage WHERE created_at BETWEEN NOW() - INTERVAL '24 hours' AND NOW()
+             GROUP BY 1 ORDER BY 1",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(AnalyticsSummary {
+            providers,
+            hourly_usage,
+        })
     }
 
     pub async fn get_council_runs(&self, limit: usize) -> Result<Vec<CouncilRun>, AppError> {
         sqlx::query_as::<_, CouncilRun>(
-            "SELECT id, title, status, phase, director_agent, ruling_summary, confidence, obsidian_path, created_at, updated_at FROM council_runs ORDER BY created_at DESC LIMIT $1",
+            "SELECT * FROM council_runs ORDER BY created_at DESC LIMIT $1",
         )
         .bind(limit as i64)
         .fetch_all(&self.pool)
@@ -199,7 +254,7 @@ impl PostgresReader {
 
     pub async fn get_failed_tasks(&self) -> Result<Vec<Task>, AppError> {
         sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason FROM tasks WHERE status = 'failed' ORDER BY updated_at DESC LIMIT 10",
+            "SELECT * FROM tasks WHERE status = 'failed' ORDER BY updated_at DESC LIMIT 10",
         )
         .fetch_all(&self.pool)
         .await
@@ -208,7 +263,7 @@ impl PostgresReader {
 
     pub async fn get_blocked_tasks(&self) -> Result<Vec<Task>, AppError> {
         sqlx::query_as::<_, Task>(
-            "SELECT id, title, priority, status, owner_agent, created_at, updated_at, blocked_reason FROM tasks WHERE status = 'blocked' ORDER BY updated_at DESC LIMIT 10",
+            "SELECT * FROM tasks WHERE status = 'blocked' ORDER BY updated_at DESC LIMIT 10",
         )
         .fetch_all(&self.pool)
         .await
@@ -307,62 +362,54 @@ impl PostgresReader {
         })
     }
 
-    pub async fn claim_task(&self, task_id: &str, agent_id: &str) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE tasks SET status = 'in_progress', owner_agent = $1, started_at = NOW(), updated_at = NOW() WHERE id = $2"
+    pub async fn transition_task(
+        &self,
+        id: &str,
+        actor: &str,
+        next: TaskStatus,
+        notes: Option<&str>,
+    ) -> Result<(), AppError> {
+        let (previous, event) = match next {
+            TaskStatus::InProgress => ("pending", "claimed"),
+            TaskStatus::Completed => ("in_progress", "completed"),
+            TaskStatus::Failed => ("in_progress", "failed"),
+            _ => return Err(AppError::BadRequest("unsupported task transition".into())),
+        };
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET status = $1, updated_at = NOW(),
+                started_at = CASE WHEN $1 = 'in_progress' THEN NOW() ELSE started_at END,
+                completed_at = CASE WHEN $1 IN ('completed','failed') THEN NOW() END,
+                blocked_reason = CASE WHEN $1 = 'failed' THEN $2 END
+             WHERE id = $3 AND owner_agent = $4 AND status = $5
+             AND NOT EXISTS (SELECT 1 FROM missions WHERE root_task_id = $3)",
         )
-        .bind(agent_id)
-        .bind(task_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-        Ok(())
-    }
-
-    pub async fn complete_task(&self, task_id: &str, notes: Option<&str>) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE tasks SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1"
-        )
-        .bind(task_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if let Some(n) = notes {
-            let event_id = format!("evt-{}", uuid::Uuid::new_v4());
-            sqlx::query(
-                "INSERT INTO task_events (id, task_id, event_type, summary, created_at) VALUES ($1, $2, 'completed', $3, NOW())",
-            )
-            .bind(event_id)
-            .bind(task_id)
-            .bind(n)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        .bind(next)
+        .bind(notes)
+        .bind(id)
+        .bind(actor)
+        .bind(previous)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            let owner: String = sqlx::query_scalar("SELECT owner_agent FROM tasks WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::NotFound("task not found".into()))?;
+            if owner != actor {
+                return Err(AppError::PermissionDenied(
+                    "task belongs to another agent".into(),
+                ));
+            }
+            return Err(AppError::Conflict(
+                "TASK_STATE_CONFLICT",
+                format!("task cannot be {event} in its current state"),
+            ));
         }
-        Ok(())
-    }
-
-    pub async fn fail_task(&self, task_id: &str, reason: &str) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE tasks SET status = 'failed', blocked_reason = $1, updated_at = NOW() WHERE id = $2"
-        )
-        .bind(reason)
-        .bind(task_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let event_id = format!("evt-{}", uuid::Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO task_events (id, task_id, event_type, summary, created_at) VALUES ($1, $2, 'failed', $3, NOW())",
-        )
-        .bind(event_id)
-        .bind(task_id)
-        .bind(reason)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::task_event(&mut tx, id, event, notes.unwrap_or(event)).await?;
+        tx.commit().await?;
+        metrics::counter!("task_transitions_total", "event" => event).increment(1);
         Ok(())
     }
 

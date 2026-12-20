@@ -17,6 +17,7 @@ pub enum AppError {
     Auth(String),
     NotFound(String),
     BadRequest(String),
+    Conflict(&'static str, String),
     Internal(String),
     PermissionDenied(String),
 }
@@ -28,11 +29,18 @@ impl IntoResponse for AppError {
             AppError::Redis(m) => (StatusCode::INTERNAL_SERVER_ERROR, "REDIS_ERROR", m),
             AppError::Auth(m) => (StatusCode::UNAUTHORIZED, "AUTH_FAILED", m),
             AppError::NotFound(m) => (StatusCode::NOT_FOUND, "NOT_FOUND", m),
+            AppError::Conflict(code, m) => (StatusCode::CONFLICT, code, m),
             AppError::BadRequest(m) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", m),
             AppError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", m),
             AppError::PermissionDenied(m) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED", m),
         };
 
+        let message = if status.is_server_error() {
+            tracing::error!(code, %message, "request failed");
+            "service operation failed".to_owned()
+        } else {
+            message
+        };
         let body = Json(json!({
             "code": code,
             "message": message,
@@ -49,6 +57,7 @@ impl fmt::Display for AppError {
             AppError::Redis(m) => write!(f, "Redis error: {}", m),
             AppError::Auth(m) => write!(f, "Auth error: {}", m),
             AppError::NotFound(m) => write!(f, "Not found: {}", m),
+            AppError::Conflict(code, m) => write!(f, "{code}: {m}"),
             AppError::BadRequest(m) => write!(f, "Bad request: {}", m),
             AppError::Internal(m) => write!(f, "Internal error: {}", m),
             AppError::PermissionDenied(m) => write!(f, "Permission denied: {}", m),
@@ -57,6 +66,22 @@ impl fmt::Display for AppError {
 }
 
 impl std::error::Error for AppError {}
+
+impl From<sqlx::Error> for AppError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Database(e.to_string())
+    }
+}
+impl From<tokio::task::JoinError> for AppError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
+impl From<std::io::Error> for AppError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Internal(e.to_string())
+    }
+}
 
 // ============ Health & Status ============
 
@@ -140,6 +165,8 @@ pub enum AgentState {
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Task {
     pub id: String,
+    pub description: Option<String>,
+    pub created_by_agent: Option<String>,
     pub title: String,
     pub priority: TaskPriority,
     pub status: TaskStatus,
@@ -319,19 +346,18 @@ pub struct AnalyticsSummary {
     pub hourly_usage: Vec<UsageDataPoint>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct ProviderAnalytics {
     pub provider: String,
     pub avg_latency_ms: f64,
     pub total_cost_usd: f64,
-    pub total_tokens: i32,
-    pub success_rate: f64,
+    pub total_tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UsageDataPoint {
     pub timestamp: DateTime<Utc>,
-    pub tokens: i32,
+    pub tokens: i64,
     pub cost_usd: f64,
 }
 
@@ -359,31 +385,31 @@ pub struct TelegramRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSummary {
-    pub total_tokens: i32,
+    pub total_tokens: i64,
     pub total_cost_usd: f64,
     pub by_agent: Vec<UsageByAgent>,
     pub by_model: Vec<UsageByModel>,
     pub by_day: Vec<UsageByDay>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UsageByAgent {
     pub agent_id: String,
-    pub tokens: i32,
+    pub tokens: i64,
     pub cost_usd: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UsageByModel {
     pub model_name: String,
-    pub tokens: i32,
+    pub tokens: i64,
     pub cost_usd: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct UsageByDay {
     pub day: String,
-    pub tokens: i32,
+    pub tokens: i64,
     pub cost_usd: f64,
 }
 
@@ -396,7 +422,6 @@ pub struct CouncilRun {
     pub status: String,
     pub phase: CouncilPhase,
     pub director_agent: String,
-    #[sqlx(default)]
     pub participants: Vec<String>,
     pub ruling_summary: Option<String>,
     pub confidence: Option<f64>,
@@ -457,32 +482,16 @@ pub enum EventLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemHealth {
     pub timestamp: i64,
-    pub host: HostMetrics,
     pub redis: ServiceMetrics,
     pub postgres: ServiceMetrics,
     pub backend: ServiceMetrics,
     pub frontend: ServiceMetrics,
-    pub containers: ContainerMetrics,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostMetrics {
-    pub cpu_percent: f64,
-    pub memory_percent: f64,
-    pub disk_percent: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceMetrics {
     pub status: String,
     pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContainerMetrics {
-    pub running: i32,
-    pub stopped: i32,
-    pub unhealthy: i32,
 }
 
 // ============ Queue Summary ============
@@ -504,6 +513,7 @@ pub struct QueueSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overview {
+    pub total_cost_usd: f64,
     pub system_health: SystemHealth,
     pub active_agents: Vec<Agent>,
     pub configured_agents: Vec<ConfiguredAgent>,

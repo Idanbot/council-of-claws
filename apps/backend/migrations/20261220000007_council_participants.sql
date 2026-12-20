@@ -1,0 +1,1 @@
+ALTER TABLE council_runs ADD COLUMN IF NOT EXISTS participants TEXT[] NOT NULL DEFAULT '{}';
