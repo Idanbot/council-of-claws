@@ -1,39 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$ROOT_DIR"
+python3 - "${ENV_FILE:-.env}" "${1:-}" <<'PY'
+import os
+import secrets
+import sys
+import tempfile
+from pathlib import Path
 
-ENV_FILE="${ENV_FILE:-.env}"
-APPLY_MODE="${1:-}"
-
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Missing ${ENV_FILE}. Run 'make setup-env' first."
-  exit 1
-fi
-
-require_cmd() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "Missing required command: $1"
-    exit 1
-  fi
+path = Path(sys.argv[1])
+agents = ["director", "contractor", "architect", "senior-engineer", "junior-engineer", "intern"]
+values = {
+    "OPERATOR_TOKEN": secrets.token_urlsafe(32),
+    "OPENCLAW_GATEWAY_TOKEN": secrets.token_urlsafe(32),
+    "AGENT_TOKENS": ",".join(f"{a}={secrets.token_urlsafe(32)}" for a in agents),
 }
-
-require_cmd python3
-
-mapfile -t generated < <(python3 -c 'import secrets; print("OPENCLAW_GATEWAY_TOKEN=" + secrets.token_urlsafe(32)); print("AGENT_TOKENS=director=" + secrets.token_urlsafe(32))')
-
-gateway_token_line="${generated[0]}"
-agent_tokens_line="${generated[1]}"
-
-if [[ "$APPLY_MODE" == "--apply" ]]; then
-  bash scripts/dev/set-env-value.sh OPENCLAW_GATEWAY_TOKEN "${gateway_token_line#OPENCLAW_GATEWAY_TOKEN=}" >/dev/null
-  bash scripts/dev/set-env-value.sh AGENT_TOKENS "${agent_tokens_line#AGENT_TOKENS=}" >/dev/null
-fi
-
-printf '%s\n' "$gateway_token_line"
-printf '%s\n' "$agent_tokens_line"
-
-if [[ "$APPLY_MODE" == "--apply" ]]; then
-  echo "Updated ${ENV_FILE}"
-fi
+if sys.argv[2] in ("--apply", "--setup"):
+    if sys.argv[2] == "--setup":
+        if path.exists():
+            raise SystemExit(f"{path} already exists")
+        template = Path(".env.example").read_text()
+        values.update(COUNCIL_UID=str(os.getuid()), COUNCIL_GID=str(os.getgid()))
+        template = template.replace("change-me", secrets.token_urlsafe(24))
+    else:
+        template = path.read_text()
+    lines = [line for line in template.splitlines() if line.partition("=")[0] not in values]
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+        temp.write("\n".join(lines) + "\n")
+        for key, value in values.items():
+            temp.write(f"{key}={value}\n")
+    os.replace(temp.name, path)
+    print(f"Updated {path} (mode 0600)")
+else:
+    for key, value in values.items():
+        print(f"{key}={value}")
+PY

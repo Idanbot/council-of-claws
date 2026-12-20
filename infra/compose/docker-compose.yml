@@ -25,7 +25,7 @@ services:
         "warning"
       ]
     volumes:
-      - ../../data/redis:/data
+      - ${COUNCIL_DATA_DIR:-../../data}/redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -36,6 +36,12 @@ services:
   postgres:
     <<: *defaults
     image: postgres:18-alpine
+    # The image fixes ownership of PGDATA, but its versioned parent is also a host mount.
+    entrypoint:
+      - sh
+      - -ec
+      - 'chown postgres:postgres /var/lib/postgresql && chmod 0750 /var/lib/postgresql && exec docker-entrypoint.sh "$$@"'
+      - --
     shm_size: "256m"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-council}
@@ -52,8 +58,7 @@ services:
       - -c
       - work_mem=4MB
     volumes:
-      - ../../data/postgres:/var/lib/postgresql
-      - ./schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+      - ${COUNCIL_DATA_DIR:-../../data}/postgres:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
@@ -63,22 +68,26 @@ services:
 
   backend:
     <<: *defaults
-    user: "1000:1000"
+    user: "${COUNCIL_UID:-1000}:${COUNCIL_GID:-1000}"
     build:
       context: ../../apps/backend
     image: ${BACKEND_IMAGE:-council/backend:local}
-    env_file:
-      - path: ../../.env
-        required: false
     environment:
       APP_PORT: 8080
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      OBSIDIAN_VAULT_NAME: ${OBSIDIAN_VAULT_NAME:-obsidian}
+      SKILLS_DIR: /app/.agents/skills
       REDIS_URL: redis://redis:6379/0
       AGENT_TOKENS: ${AGENT_TOKENS:-}
       AGENT_HEARTBEAT_TTL_SECS: ${AGENT_HEARTBEAT_TTL_SECS:-120}
       BACKEND_LOG_PATH: /app/logs/backend.log
       GATEWAY_HOST: gateway
       GATEWAY_PORT: 18789
-      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-council-local-gateway-token}
       TIMEZONE: ${TIMEZONE:-UTC}
       TZ: ${TIMEZONE:-UTC}
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-council}:${POSTGRES_PASSWORD:-council-dev-password}@postgres:5432/${POSTGRES_DB:-council}}
@@ -92,14 +101,15 @@ services:
         condition: service_healthy
         restart: true
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
     expose:
       - "8080"
     volumes:
-      - ../../data/obsidian:/app/data/obsidian
-      - ../../data/openclaw:/app/data/openclaw
+      - ${COUNCIL_DATA_DIR:-../../data}/logs:/app/logs
+      - ${COUNCIL_DATA_DIR:-../../data}/obsidian:/app/data/obsidian
+      - ${COUNCIL_DATA_DIR:-../../data}/openclaw:/app/data/openclaw
       - ../../.agents:/app/.agents:ro
-      - ../../data/workspace:/app/data/workspace
+      - ${COUNCIL_DATA_DIR:-../../data}/workspace:/app/data/workspace
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/health >/dev/null 2>&1"]
       interval: 10s
@@ -112,13 +122,10 @@ services:
     build:
       context: ../../apps/dashboard
     image: ${DASHBOARD_IMAGE:-council/dashboard:local}
-    env_file:
-      - path: ../../.env
-        required: false
     environment:
       DASHBOARD_PORT: 3000
+      OPERATOR_TOKEN: ${OPERATOR_TOKEN:-}
       INTERNAL_API_BASE_URL: http://backend:8080
-      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-council-local-gateway-token}
       GATEWAY_PORT: ${GATEWAY_PORT:-18789}
       PUBLIC_GATEWAY_URL: ${PUBLIC_GATEWAY_URL:-}
       TIMEZONE: ${TIMEZONE:-UTC}
@@ -138,24 +145,29 @@ services:
 
   gateway:
     <<: *defaults
+    user: "${COUNCIL_UID:-1000}:${COUNCIL_GID:-1000}"
     build:
       context: ../../apps/gateway
       args:
         OPENCLAW_BASE_IMAGE: ${OPENCLAW_IMAGE:-ghcr.io/openclaw/openclaw@sha256:9d5f1dfbd5deedc37706c78f745b958ffbe9b4f20840cfb4d49c617a50326902}
     image: ${GATEWAY_IMAGE:-council/gateway:local}
     command:
-      [
-        "sh",
-        "-c",
-        "mkdir -p /home/node/.openclaw/config && if [ ! -f /home/node/.openclaw/config/openclaw.json5 ]; then cp /opt/council/bootstrap-config/openclaw.json5 /home/node/.openclaw/config/openclaw.json5; fi && exec openclaw gateway run"
-      ]
-    env_file:
-      - path: ../../.env
-        required: false
+      - sh
+      - -ec
+      - |
+        : "$${OPENCLAW_GATEWAY_TOKEN:?Set OPENCLAW_GATEWAY_TOKEN}"
+        config=/home/node/.openclaw/config/openclaw.json5
+        mkdir -p /home/node/.openclaw/config
+        if [ ! -f "$$config" ]; then
+          cp /opt/council/bootstrap-config/openclaw.json5 "$$config"
+        fi
+        exec openclaw gateway run
     environment:
       REDIS_URL: redis://redis:6379/0
       OBSIDIAN_PATH: /obsidian
       WORKSPACE_PATH: /workspace
+      HOME: /home/node
+      COC_BACKEND_BASE_URL: http://backend:8080
       AGENT_TOKENS: ${AGENT_TOKENS:-}
       TIMEZONE: ${TIMEZONE:-UTC}
       TZ: ${TIMEZONE:-UTC}
@@ -164,21 +176,24 @@ services:
       PUBLIC_DASHBOARD_ORIGIN: ${PUBLIC_DASHBOARD_ORIGIN:-http://127.0.0.1:${DASHBOARD_PORT:-3000}}
       PUBLIC_DASHBOARD_INSECURE_ORIGIN: ${PUBLIC_DASHBOARD_INSECURE_ORIGIN:-http://127.0.0.1:${DASHBOARD_PORT:-3000}}
       OPENCLAW_CONFIG_PATH: /home/node/.openclaw/config/openclaw.json5
-      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-council-local-gateway-token}
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-}
       DATABASE_URL: ${OPENCLAW_DATABASE_URL:-postgresql://${POSTGRES_USER:-council}:${POSTGRES_PASSWORD:-council-dev-password}@postgres:5432/${POSTGRES_DB:-council}}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
-      GEMINI_API_KEY: ${GEMINI_API_KEY}
-      GROQ_API_KEY: ${GROQ_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      EXA_API_KEY: ${EXA_API_KEY:-}
       COPILOT_GITHUB_TOKEN: ${COPILOT_GITHUB_TOKEN:-}
       GH_TOKEN: ${GH_TOKEN:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
-      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
     volumes:
-      - ../../data/openclaw:/home/node/.openclaw
-      - ../../data/workspace:/workspace
-      - ../../data/obsidian:/obsidian
+      - ${COUNCIL_DATA_DIR:-../../data}/openclaw:/home/node/.openclaw
+      - ${COUNCIL_DATA_DIR:-../../data}/workspace:/workspace
+      - ${COUNCIL_DATA_DIR:-../../data}/obsidian:/obsidian
       - ../../apps:/repo/apps:ro
       - ../../docs:/repo/docs:ro
       - ../../infra:/repo/infra:ro
@@ -201,14 +216,21 @@ services:
       - "127.0.0.1:${GATEWAY_PORT:-18789}:18789"
     expose:
       - "18789"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:18789/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
 
   cloudflared:
     <<: *defaults
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     profiles: ["tunnel"]
     environment:
       TZ: ${TIMEZONE:-UTC}
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN:-}
+      TUNNEL_TOKEN: ${CLOUDFLARED_TOKEN:-}
+    command: tunnel --no-autoupdate run
     depends_on:
       dashboard:
         condition: service_started

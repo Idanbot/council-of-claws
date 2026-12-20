@@ -109,7 +109,8 @@ if [[ "$notification_enabled" != "true" ]]; then
 fi
 
 telegram_bot_token="$(get_env_value TELEGRAM_BOT_TOKEN "")"
-telegram_allowed_user_ids="$(get_env_value TELEGRAM_ALLOWED_USER_IDS "")"
+telegram_allowed_user_ids="$(get_env_value TELEGRAM_CHAT_ID "")"
+telegram_allowed_user_ids="${telegram_allowed_user_ids:-$(get_env_value TELEGRAM_ALLOWED_USER_IDS "")}"
 if [[ -z "$telegram_bot_token" ]] || [[ -z "$telegram_allowed_user_ids" ]]; then
   log "Deploy notification skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_ALLOWED_USER_IDS missing"
   exit 0
@@ -153,19 +154,14 @@ if [[ "$all_ready" != "true" ]]; then
 fi
 
 dashboard_port="$(get_env_value DASHBOARD_PORT 3000)"
-gateway_port="$(get_env_value GATEWAY_PORT 18789)"
-gateway_token="$(get_env_value OPENCLAW_GATEWAY_TOKEN council-local-gateway-token)"
 public_dashboard_origin="$(get_env_value PUBLIC_DASHBOARD_ORIGIN "")"
 public_dashboard_insecure_origin="$(get_env_value PUBLIC_DASHBOARD_INSECURE_ORIGIN "")"
-public_gateway_url="$(get_env_value PUBLIC_GATEWAY_URL "")"
 
 if [[ -z "$public_dashboard_origin" ]]; then
   public_dashboard_origin="http://127.0.0.1:${dashboard_port}"
 fi
 
-if [[ -z "$public_gateway_url" ]]; then
-  public_gateway_url="http://127.0.0.1:${gateway_port}/#token=${gateway_token}"
-fi
+public_gateway_url="${public_dashboard_origin%/}/gateway"
 
 profile_name="local"
 if [[ "$cloudflared_running" == "true" ]]; then
@@ -174,7 +170,7 @@ fi
 
 run_date_utc="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 dashboard_url_local="http://127.0.0.1:${dashboard_port}"
-gateway_url_local="http://127.0.0.1:${gateway_port}/#token=${gateway_token}"
+gateway_url_local="${dashboard_url_local}/gateway"
 
 status_block="$(printf '%s\n' "${status_lines[@]}")"
 status_block="$(escape_html "$status_block")"
@@ -209,8 +205,6 @@ ${public_block}
 EOF
 )"
 
-echo "::add-mask::$telegram_bot_token"
-
 IFS=',' read -r -a telegram_targets <<<"$telegram_allowed_user_ids"
 telegram_target="$(printf '%s' "${telegram_targets[0]:-}" | xargs)"
 if [[ -z "$telegram_target" ]]; then
@@ -218,7 +212,9 @@ if [[ -z "$telegram_target" ]]; then
   exit 0
 fi
 
-curl -fsS -X POST "https://api.telegram.org/bot${telegram_bot_token}/sendMessage" \
+[[ "$telegram_bot_token" =~ ^[a-zA-Z0-9:_-]+$ ]] || { echo "Invalid bot token format" >&2; exit 1; }
+printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$telegram_bot_token" | \
+  curl -fsS --max-time 15 -K - -X POST \
   -d "chat_id=${telegram_target}" \
   -d "parse_mode=HTML" \
   -d "disable_web_page_preview=true" \

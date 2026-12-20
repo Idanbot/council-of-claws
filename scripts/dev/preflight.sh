@@ -78,8 +78,8 @@ ensure_not_placeholder() {
   local label="$1"
   local value="$2"
   local placeholder="$3"
-  if [[ "$value" == "$placeholder" ]]; then
-    echo "${label} is still using placeholder value '${placeholder}'"
+  if [[ -z "$value" || "$value" == "$placeholder" ]]; then
+    echo "Set a unique ${label} in $ENV_FILE"
     exit 1
   fi
 }
@@ -108,6 +108,14 @@ check_writable_dir data/workspace
 warn_if_inaccessible_dir data/postgres
 warn_if_inaccessible_dir data/redis
 
+operator_token="$(get_env_value OPERATOR_TOKEN "" "$ENV_FILE")"
+if [[ -z "$operator_token" || "$operator_token" == change-me* ]]; then
+  echo "Set OPERATOR_TOKEN in $ENV_FILE before launching the dashboard" >&2
+  exit 1
+fi
+
+ensure_not_placeholder "OPENCLAW_GATEWAY_TOKEN" "$(get_env_value OPENCLAW_GATEWAY_TOKEN "" "$ENV_FILE")" "council-local-gateway-token"
+
 if [[ "$TUNNEL_MODE" == "true" ]]; then
   cloudflared_token="$(get_env_value CLOUDFLARED_TOKEN "" "$ENV_FILE")"
   if [[ -z "$cloudflared_token" ]]; then
@@ -116,14 +124,12 @@ if [[ "$TUNNEL_MODE" == "true" ]]; then
   fi
 fi
 
-if [[ "$DEPLOY_MODE" == "true" ]]; then
+if [[ "$DEPLOY_MODE" == "true" || "$TUNNEL_MODE" == "true" ]]; then
   postgres_password="$(get_env_value POSTGRES_PASSWORD change-me "$ENV_FILE")"
-  gateway_token="$(get_env_value OPENCLAW_GATEWAY_TOKEN council-local-gateway-token "$ENV_FILE")"
   agent_tokens="$(get_env_value AGENT_TOKENS "" "$ENV_FILE")"
   openclaw_image="$(get_env_value OPENCLAW_IMAGE "" "$ENV_FILE")"
 
   ensure_not_placeholder "POSTGRES_PASSWORD" "$postgres_password" "change-me"
-  ensure_not_placeholder "OPENCLAW_GATEWAY_TOKEN" "$gateway_token" "council-local-gateway-token"
 
   if [[ -z "$agent_tokens" ]] || grep -Eq 'change-me|example|director=$' <<<"$agent_tokens"; then
     echo "AGENT_TOKENS must be set to real rotated values before deploy"

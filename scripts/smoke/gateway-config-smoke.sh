@@ -45,7 +45,7 @@ if ! grep -Eq 'OPENCLAW_CONFIG_PATH: /home/node/.openclaw/config/openclaw.json5'
   exit 1
 fi
 
-if ! grep -Eq 'OPENCLAW_GATEWAY_TOKEN: \$\{OPENCLAW_GATEWAY_TOKEN:-council-local-gateway-token\}' "$COMPOSE_FILE"; then
+if ! grep -Fq 'OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:-}' "$COMPOSE_FILE"; then
   echo "Missing OPENCLAW_GATEWAY_TOKEN wiring in $COMPOSE_FILE"
   exit 1
 fi

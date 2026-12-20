@@ -2,7 +2,7 @@
 
 [![CI/CD](https://github.com/Idanbot/council-of-claws/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Idanbot/council-of-claws/actions/workflows/ci.yml)
 [![GHCR Images](https://img.shields.io/badge/ghcr-council--of--claws-2496ED.svg?logo=docker&logoColor=white)](https://github.com/users/Idanbot/packages?repo_name=council-of-claws)
-[![Rust 1.89](https://img.shields.io/badge/rust-1.89-D34516.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust 1.95](https://img.shields.io/badge/rust-1.95-D34516.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Node 24](https://img.shields.io/badge/node-24-5FA04E.svg?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![OpenClaw 2026.4.15](https://img.shields.io/badge/openclaw-2026.4.15-0F766E.svg)](https://github.com/openclaw/openclaw)
 [![PostgreSQL 18](https://img.shields.io/badge/postgres-18-4169E1.svg?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -17,7 +17,7 @@ The Council of Claws is an autonomous platform powered by **OpenClaw** and a hig
 
 - **Autonomous Orchestration:** Multi-agent coordination using a contractor-director-worker layout in OpenClaw.
 - **Glassmorphic Observability:** Real-time Svelte dashboard with WebSocket live-streams and animated agent status.
-- **Durable Audit Trail:** Every agent decision and operation is persisted to PostgreSQL and streamed to Redis.
+- **Durable Audit Trail:** The backend records audit events in PostgreSQL and publishes a bounded Redis stream.
 - **Narrative Memory:** Automated generation of human-readable Markdown summaries for every mission and task.
 - **Advanced Auth & RBAC:** Argon2-backed backend identity verification and fine-grained scope profiles for each agent.
 - **Project Skills:** Repo-local OpenClaw skills are loaded from `.agents/skills` and scoped per agent.
@@ -28,7 +28,7 @@ The Council of Claws is an autonomous platform powered by **OpenClaw** and a hig
 
 - **Orchestrator:** [OpenClaw](https://github.com/openclaw/openclaw) (Multi-model Gateway)
 - **Backend:** Rust (Axum, SQLx, Tokio, Redis-rs)
-- **Dashboard:** SvelteKit 5 + Tailwind CSS 4
+- **Dashboard:** Svelte 5, SvelteKit 2 and Tailwind CSS 4
 - **Database:** PostgreSQL 18 + Redis 8
 - **Documentation:** Obsidian (Narrative Vault)
 - **Infrastructure:** Docker Compose + Cloudflare Tunnels
@@ -48,7 +48,7 @@ These are the tools needed to clone the repo, build the local stack, and run the
 
 These are used by `make setup`, `make launch`, and `make launch-tunnel` to prepare local app dependencies before the Docker build:
 
-- `node` and `npm`
+- Node.js 24 and `npm`
 - `rust` and `cargo`
 - `make`
 
@@ -62,7 +62,7 @@ These are only needed for specific modes or workflows:
 - Optional GitHub Copilot auth in `.env` via `COPILOT_GITHUB_TOKEN` (preferred), `GH_TOKEN`, or `GITHUB_TOKEN`, or interactively via `make copilot-login`
 - `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS` in `.env` if you want the Telegram plugin enabled
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, and `DEPLOY_NOTIFICATION_ENABLED=true` in `.env` if you want an optional Telegram deploy notification after a successful verified launch
-  The local deploy notification uses only the first ID from `TELEGRAM_ALLOWED_USER_IDS` if multiple IDs are comma-separated.
+  Set `TELEGRAM_CHAT_ID` to choose the destination for agent and deploy notifications. Both default to the first allowed ID.
 - `uv` (`uvx`) if you want `make ci` to run the pre-commit validation step locally (`uvx pre-commit run --all-files`)
 
 ## 🏁 Getting Started
@@ -71,8 +71,9 @@ These are only needed for specific modes or workflows:
    ```bash
    make setup-env
    ```
-   Fill in the provider keys you actually use in `.env`. `OPENCLAW_GATEWAY_TOKEN` protects the OpenClaw Control UI.
-   Before moving to a new machine, rotate `POSTGRES_PASSWORD`, `OPENCLAW_GATEWAY_TOKEN`, and `AGENT_TOKENS`.
+   This creates a private `.env` (0600) with a random database password, separate operator and gateway tokens, credentials for all six agents, and your local UID and GID. Add the provider keys you use.
+
+   **Upgrading an existing install** — Setup leaves your `.env` untouched. Add a random `OPERATOR_TOKEN`, replace any placeholder gateway and agent credentials, and recreate the services. See the [upgrade instructions](docs/deployment.md#upgrading-an-existing-install).
 
    If you want the optional Cloudflare tunnel profile, set `CLOUDFLARED_TOKEN` too.
 
@@ -97,7 +98,8 @@ These are only needed for specific modes or workflows:
    - `make compose-up-build`
    - `make post-start-verify`
    - `make post-start-notify` when deploy notifications are enabled
-   - `make smoke-e2e-flows` to verify critical agent lifecycles
+
+   Run `make smoke-e2e-flows` separately to test the agent lifecycle with disposable data.
 
 ## 🛠 Admin & Registry
 
@@ -105,7 +107,7 @@ The Council now features a dynamic **Skill Registry** and a file-based **Admin C
 
 1. **Dynamic Skills**: New skills added to `.agents/skills` are automatically discovered by the backend. Agents can query available capabilities at runtime.
 2. **Admin UI**: Accessible at `/admin`, providing raw access to `openclaw.json5` and a live view of the skill registry.
-3. **E2E Validation**: Run `make smoke-e2e-flows` to simulate full agent loops (Director -> Junior task handoff, Obsidian design persistence, and schema generation).
+3. **E2E Validation**: Run `make smoke-e2e-flows` to exercise authentication, task handoff, usage reporting, and mission summaries against PostgreSQL and Redis.
 
    Fresh machine with the optional tunnel profile:
    ```bash
@@ -141,15 +143,15 @@ The Council now features a dynamic **Skill Registry** and a file-based **Admin C
 3. **Access:**
    - **Dashboard:** `http://localhost:3000`
    - **Gateway UI:** `http://localhost:3000/gateway`
-   - **Raw Gateway URL:** `http://localhost:18789/#token=<OPENCLAW_GATEWAY_TOKEN>`
    - **Health API:** `http://localhost:8080/api/health`
-   - Prefer `/gateway` from the dashboard. The dashboard route redirects to the raw gateway URL with the shared token bootstrap attached.
+
+   Sign in to the dashboard with HTTP Basic username `operator` and your `OPERATOR_TOKEN` as the password. Use HTTPS for remote access. The `/gateway` link opens `PUBLIC_GATEWAY_URL` or the local gateway on `GATEWAY_PORT`. Enter `OPENCLAW_GATEWAY_TOKEN` in the Control UI when prompted. Links contain no credentials.
 
 4. **Verify After Start:**
    ```bash
    make post-start-verify
    ```
-   This logs each verification step, waits for the dashboard, backend, and tokenized OpenClaw URL to come up, validates the health payloads, and runs an authenticated `coc-tool health` call.
+   This checks dashboard, backend and gateway health, validates the health payloads, and runs `coc-tool health`.
 
    Run dashboard component tests (Agents and System pages included):
    ```bash
@@ -162,14 +164,12 @@ The Council now features a dynamic **Skill Registry** and a file-based **Admin C
    make generate-secrets
    ```
 
-   Generate fresh values, write them into `.env`, and print the applied values:
+   To rotate the operator, gateway, and six agent bootstrap tokens in `.env` without printing them, run
    ```bash
    make generate-secrets-apply
    ```
 
-   These targets generate:
-   - `OPENCLAW_GATEWAY_TOKEN`
-   - `AGENT_TOKENS=director=...`
+   Recreate the services to apply these changes. Agents that have rotated their own secrets keep the credentials stored in PostgreSQL.
 
 6. **Approve First Remote Browser/Device Pairing:**
    Remote Control UI sessions are not auto-approved. The first time you open the Control UI from a non-localhost browser profile, OpenClaw creates a pending pairing request that must be approved once.
@@ -245,7 +245,7 @@ The Council now features a dynamic **Skill Registry** and a file-based **Admin C
    - `TELEGRAM_ALLOWED_USER_IDS`
    - `DEPLOY_NOTIFICATION_ENABLED=true`
 
-   If `TELEGRAM_ALLOWED_USER_IDS` contains multiple comma-separated IDs, the local deploy notification sends only to the first one.
+   Set `TELEGRAM_CHAT_ID` to override the default destination (the first allowed ID).
 
    Manual trigger:
    ```bash
@@ -269,11 +269,12 @@ The Council now features a dynamic **Skill Registry** and a file-based **Admin C
   - `PUBLIC_DASHBOARD_ORIGIN`
   - `PUBLIC_DASHBOARD_INSECURE_ORIGIN`
   - `TRUSTED_PROXY_CIDR`
-- Runtime telemetry is split between:
-  - `dash:agents:status` (live heartbeat cache only; stale entries expire using `AGENT_HEARTBEAT_TTL_SECS`)
-  - `dash:agents:configured` (configured roster cache)
+- Redis stores per-agent heartbeats in `dash:agents:heartbeats`. The backend compares them to the OpenClaw roster and uses `AGENT_HEARTBEAT_TTL_SECS` to distinguish live and stale agents.
+- Set `OBSIDIAN_VAULT_NAME` to the name of the vault on the device that opens mission links.
 
 ### Runtime APIs
+
+Direct backend admin config, runtime status, and WebSocket requests require the operator bearer token. Agent writes and self-service secret rotation require `X-Agent-Id` and the corresponding agent bearer token. Set `CORS_ORIGINS` to a comma-separated list of explicit HTTP(S) origins if a browser must contact the backend directly.
 
 - `GET /api/agents/status` returns configured-vs-live diff with stale markers and heartbeat age.
 - `GET /api/models/status` returns provider configuration status and configured model assignments per agent.
@@ -320,7 +321,7 @@ When both are set, the workflow sends a Telegram summary with the check results,
 - **Repo-first handoff:** push the repo, copy `.env`, and start fresh with `make launch` on the next machine.
 - **Tunnel handoff:** if the next machine should expose the tunnel too, copy `.env` with `CLOUDFLARED_TOKEN` set and use `make launch-tunnel`.
 - **Deploy guardrails:** run `make preflight-deploy` before first start on the new machine, and `make post-start-verify` right after startup.
-- **Resume exact runtime state:** export a sanitized snapshot with `make state-export`, move the archive plus `.env`, then restore with `make state-import ARCHIVE=tmp/council-state-YYYYMMDDTHHMMSSZ.tar.gz`.
+- **Resume existing state** — Follow the [backup and restore instructions](docs/deployment.md#resume-existing-state) to transfer a private snapshot to an empty data directory.
 
 ## 📖 Documentation
 

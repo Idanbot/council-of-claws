@@ -64,7 +64,6 @@ wait_for_http() {
 dashboard_port="$(get_env_value DASHBOARD_PORT 3000)"
 backend_port="$(get_env_value BACKEND_PORT 8080)"
 gateway_port="$(get_env_value GATEWAY_PORT 18789)"
-gateway_token="$(get_env_value OPENCLAW_GATEWAY_TOKEN council-local-gateway-token)"
 agent_tokens="$(get_env_value AGENT_TOKENS "")"
 
 director_token="$(printf '%s' "$agent_tokens" | tr ',' '\n' | awk -F= '$1=="director" {print $2}' | tail -n1)"
@@ -76,7 +75,7 @@ fi
 log "Starting post-start verification"
 wait_for_http "dashboard health" "http://127.0.0.1:${dashboard_port}/health" 45
 wait_for_http "backend health" "http://127.0.0.1:${backend_port}/api/health" 45
-wait_for_http "OpenClaw gateway" "http://127.0.0.1:${gateway_port}/?token=${gateway_token}" 60
+wait_for_http "OpenClaw gateway" "http://127.0.0.1:${gateway_port}/healthz" 60
 
 log "Validating backend health payload"
 backend_health="$(curl -fsS "http://127.0.0.1:${backend_port}/api/health")"
@@ -94,7 +93,7 @@ if ! grep -Eq '"status"\s*:\s*"(ok|healthy)"' <<<"$dashboard_health"; then
 fi
 log "Dashboard health payload looks good"
 
-log "Running authenticated coc-tool health check"
+log "Running coc-tool health check"
 coc_health="$(
   COC_BACKEND_BASE_URL="http://127.0.0.1:${backend_port}" \
   COC_AGENT_ID="director" \

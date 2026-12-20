@@ -3,7 +3,7 @@
 The platform is designed to support two distinct handoff modes:
 
 - `repo-first`: clone the repo and start clean state on the next machine.
-- `resume-state`: move a sanitized `data/` snapshot when you want exact continuity.
+- `resume-state`: transfer a private snapshot of the databases and runtime files.
 
 ## Prerequisites
 
@@ -15,7 +15,7 @@ The platform is designed to support two distinct handoff modes:
 
 ### Bootstrap/build tools
 - `make`
-- Node.js + `npm`
+- Node.js 24 and `npm`
 - Rust + `cargo`
 
 ### Optional
@@ -26,12 +26,11 @@ The platform is designed to support two distinct handoff modes:
 ## Deployment Steps
 
 1. **Environment Setup:**
-   Copy `.env.example` to `.env` and fill in your API keys (Google, Groq, Telegram).
+   Generate a private `.env` with credentials for PostgreSQL, the operator, OpenClaw and all six agents.
    ```bash
    make setup-env
    ```
-   `OPENCLAW_GATEWAY_TOKEN` controls Control UI access and defaults to a local-only development token.
-   Rotate `POSTGRES_PASSWORD`, `OPENCLAW_GATEWAY_TOKEN`, and `AGENT_TOKENS` before the first deploy on a new machine.
+   Add your provider keys. The generated `COUNCIL_UID` and `COUNCIL_GID` let the backend and gateway write to shared host directories. Use the UID and GID of the user who owns those directories.
    Set `CLOUDFLARED_TOKEN` too if this machine should expose the optional tunnel profile.
 
 2. **Preflight:**
@@ -98,12 +97,12 @@ The platform is designed to support two distinct handoff modes:
 
 5. **Verify:**
    Check the dashboard at `http://127.0.0.1:3000`.
-   Open the OpenClaw Control UI from `http://127.0.0.1:3000/gateway` or print the raw tokenized URL with `make gateway-url`.
+   Sign in to `http://127.0.0.1:3000` as `operator` with the password from `OPERATOR_TOKEN`. Use `make gateway-url` to print the dashboard link to OpenClaw. Enter `OPENCLAW_GATEWAY_TOKEN` in the Control UI when prompted.
    Then run:
    ```bash
    make post-start-verify
    ```
-   This verifies dashboard health, backend health, the tokenized OpenClaw URL, and an authenticated `coc-tool health` call.
+   This verifies the dashboard and backend health payloads, checks the OpenClaw `/healthz` endpoint, and runs `coc-tool health`.
 
 ## Runtime State
 
@@ -122,17 +121,17 @@ Additional runtime notes:
 - To re-seed the gateway config from the repo bootstrap file, remove `data/openclaw/config/openclaw.json5` and restart the gateway.
 - The gateway listens on `0.0.0.0` inside the container, while Compose publishes it on `127.0.0.1:${GATEWAY_PORT}` on the host. This is expected and compatible with the optional Cloudflare tunnel.
 
-## Public Routes
+## Upgrading an existing install
 
-When the tunnel is enabled, the public hostname is controlled by the Cloudflare Tunnel configuration associated with `CLOUDFLARED_TOKEN`, not by files in this repo. The externally useful paths are:
+`make setup-env` preserves existing files. Before recreating services, add a unique `OPERATOR_TOKEN` to `.env`. Generate it with `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` in a private terminal. Replace any placeholder gateway and agent credentials. `make generate-secrets-apply` rotates all three sets of tokens together. It preserves the database settings. Keep `.env` private with `chmod 600 .env`.
 
-- Dashboard UI: `/`
-- Dashboard health: `/health`
-- Gateway redirect via dashboard: `/gateway`
-- Raw OpenClaw gateway UI: `/?token=<OPENCLAW_GATEWAY_TOKEN>`
-- Backend health is local-only by default: `http://127.0.0.1:8080/api/health`
+Check `COUNCIL_UID` and `COUNCIL_GID` against `id -u` and `id -g` on the destination. Ensure this account can write the OpenClaw, Obsidian, workspace, and log directories. PostgreSQL and Redis manage their own directory ownership. Back up your data before upgrading. Run `make compose-up-build` to recreate the services from source.
 
-`/gateway` is the preferred external entry point because the dashboard app redirects it to the tokenized raw gateway URL for the same hostname.
+## Public routes
+
+Route the dashboard through HTTPS. The dashboard requires HTTP Basic authentication except on `/health`. Its proxy authenticates admin and WebSocket requests to the backend. Keep the backend port on loopback.
+
+For remote OpenClaw access, route a separate HTTPS hostname to the gateway and set `PUBLIC_GATEWAY_URL` and `PUBLIC_GATEWAY_ORIGIN` accordingly. The dashboard's `/gateway` link defaults to `http://127.0.0.1:${GATEWAY_PORT}/` on the browser's machine. Keep credentials out of URLs and approve new devices through OpenClaw.
 
 ## Repo-First Handoff
 
@@ -146,22 +145,23 @@ This path gives you the latest published images and a clean runtime state.
 
 ## Resume Existing State
 
-When you want the next machine to pick up exactly where the current one left off:
+The archive contains private runtime files and may include credentials. Protect it like `.env`. Each service exports a consistent database snapshot. To keep both databases and the filesystem in sync, pause application writers during export. Leave PostgreSQL and Redis running.
 
-1. Export a sanitized snapshot:
-   ```bash
-   make state-export
-   ```
-2. Move the generated archive from `tmp/` plus your `.env` file to the new machine.
-3. On the new machine, clone the repo and restore the snapshot:
-   ```bash
-   make state-import ARCHIVE=tmp/council-state-YYYYMMDDTHHMMSSZ.tar.gz
-   ```
-   Or run:
-   ```bash
-   bash scripts/dev/import-state.sh tmp/council-state-YYYYMMDDTHHMMSSZ.tar.gz
-   ```
-4. Start the stack with `make compose-up`.
-5. Run `make post-start-verify`.
+```bash
+docker compose --env-file .env -f infra/compose/docker-compose.yml stop backend gateway
+make state-export
+docker compose --env-file .env -f infra/compose/docker-compose.yml start backend gateway
+```
 
-The export intentionally excludes transient OpenClaw logs, sqlite `-wal` and `-shm` files, config backups, and update-check noise so the handoff stays clean.
+The archive under `tmp/` includes a PostgreSQL custom dump, a Redis RDB snapshot, and runtime files including SQLite write-ahead logs. The export skips raw database directories, logs and config backups. Transfer the archive and `.env` separately over a trusted channel.
+
+On the destination, use a fresh checkout with an empty `data/` directory (a tracked `.gitkeep` is fine). Restore before starting the stack or running preflight. Use Python 3.12 or later and Docker Compose. Set the destination UID and GID in `.env`. Import only trusted archives produced by this version of `make state-export`. Older raw data archives require a new export from the original installation.
+
+```bash
+make state-import ARCHIVE=tmp/council-state-YYYYMMDDTHHMMSSZ.tar.gz
+make preflight-deploy
+make compose-up
+make post-start-verify
+```
+
+The importer rebuilds PostgreSQL and Redis in a temporary Compose project and installs the restored directory after both succeed. Check a known task and its Obsidian note before retiring the old installation.

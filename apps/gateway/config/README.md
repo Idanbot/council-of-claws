@@ -20,4 +20,4 @@ The gateway image build copies this directory into:
 - On first boot, OpenClaw may rewrite the copied file in `data/openclaw/config/openclaw.json5` to add runtime-managed `channels` and `meta` fields.
 - After that first copy, runtime changes to `data/openclaw/config/openclaw.json5` persist across container restarts.
 - The tradeoff is that later edits to the repo bootstrap file do not automatically replace an existing runtime file. To re-seed from the repo version, remove `data/openclaw/config/openclaw.json5` and restart the gateway.
-- Gateway auth stays enabled. Open the Control UI through `http://127.0.0.1:3000/gateway` or a raw tokenized URL.
+- Sign in as `operator` at `http://127.0.0.1:3000/gateway` and enter the separate gateway token in the Control UI when prompted. Keep credentials out of links.

@@ -23,7 +23,7 @@ COMPOSE_WITH_ENV := docker compose --env-file $(ENV_FILE) -f $(COMPOSE_FILE)
 	deploy-notification-on deploy-notification-off post-start-notify \
 	launch launch-tunnel \
 	remote-worker-up remote-worker-down \
-	smoke smoke-compose smoke-gateway smoke-openclaw smoke-timezone smoke-internal-api smoke-agent-backend \
+	smoke smoke-compose smoke-gateway smoke-openclaw smoke-timezone smoke-internal-api smoke-agent-backend smoke-e2e-flows \
 	preflight preflight-deploy post-start-verify \
 	state-export state-import \
 	clean prune
@@ -35,8 +35,7 @@ setup: setup-env deps ## Bootstrap local project prerequisites
 
 setup-env: ## Create .env from .env.example if missing
 	@if [[ ! -f "$(ENV_FILE)" ]]; then \
-		cp "$(ENV_EXAMPLE)" "$(ENV_FILE)"; \
-		echo "Created $(ENV_FILE) from $(ENV_EXAMPLE)"; \
+		ENV_FILE="$(ENV_FILE)" bash scripts/dev/generate-secrets.sh --setup; \
 	else \
 		echo "$(ENV_FILE) already exists"; \
 	fi
@@ -64,7 +63,7 @@ format-check: backend-fmt-check ## Verify formatting without changing files
 precommit: ## Run pre-commit hooks across all files (same as CI validate step)
 	uvx pre-commit run --all-files
 
-ci: precommit check format-check lint smoke ## Run comprehensive quality gate (pre-commit, checks, lint, smoke tests) to prepare for CI/CD
+ci: precommit check format-check lint backend-test dashboard-test dashboard-build smoke ## Run comprehensive quality gate (pre-commit, checks, lint, smoke tests) to prepare for CI/CD
 
 backend-check: ## Compile-check backend
 	cargo check --manifest-path "$(BACKEND_DIR)/Cargo.toml"
@@ -97,7 +96,7 @@ dashboard-dev: ## Run dashboard dev server
 	npm --prefix "$(DASHBOARD_DIR)" run dev
 
 compose-config: ## Validate docker-compose config
-	$(COMPOSE_WITH_ENV) config -q && echo compose-ok
+	docker compose --env-file "$(if $(wildcard $(ENV_FILE)),$(ENV_FILE),$(ENV_EXAMPLE))" -f "$(COMPOSE_FILE)" config -q && echo compose-ok
 
 compose-up: ## Start full stack (without build)
 	bash "$(PROJECT_ROOT)/scripts/dev/prepare-data-dirs.sh"
@@ -144,15 +143,14 @@ compose-logs: ## Tail compose logs
 compose-pull: ## Pull compose images
 	$(COMPOSE_WITH_ENV) pull
 
-gateway-url: ## Print the tokenized OpenClaw Control UI URL
-	@port="$$(grep -E '^GATEWAY_PORT=' "$(ENV_FILE)" | tail -n1 | cut -d= -f2-)"; \
-	token="$$(grep -E '^OPENCLAW_GATEWAY_TOKEN=' "$(ENV_FILE)" | tail -n1 | cut -d= -f2-)"; \
-	echo "http://127.0.0.1:$${port:-18789}/?token=$${token:-council-local-gateway-token}"
+gateway-url: ## Print the authenticated dashboard gateway link
+	@port="$$(grep -E '^DASHBOARD_PORT=' "$(ENV_FILE)" | tail -n1 | cut -d= -f2-)"; \
+	echo "http://127.0.0.1:$${port:-3000}/gateway"
 
-generate-secrets: ## Print fresh OPENCLAW_GATEWAY_TOKEN and AGENT_TOKENS values without modifying .env
+generate-secrets: ## Print fresh operator, gateway and agent tokens without modifying .env
 	@bash "$(PROJECT_ROOT)/scripts/dev/generate-secrets.sh"
 
-generate-secrets-apply: ## Generate fresh OPENCLAW_GATEWAY_TOKEN and AGENT_TOKENS values, write them into .env, and print them
+generate-secrets-apply: ## Rotate operator, gateway and agent tokens in .env
 	@bash "$(PROJECT_ROOT)/scripts/dev/generate-secrets.sh" --apply
 
 devices-list: ## List pending and paired OpenClaw device entries
@@ -226,7 +224,7 @@ smoke-compose: ## Run compose smoke test
 smoke-gateway: ## Run gateway config smoke test
 	bash "$(PROJECT_ROOT)/scripts/smoke/gateway-config-smoke.sh"
 
-smoke-openclaw: ## Boot only Redis, Postgres, and OpenClaw and verify the tokenized gateway URL
+smoke-openclaw: ## Boot only Redis, Postgres, and OpenClaw and verify gateway health
 	bash "$(PROJECT_ROOT)/scripts/smoke/openclaw-runtime-smoke.sh"
 
 smoke-timezone: ## Verify timezone env propagation across services
@@ -241,7 +239,7 @@ smoke-agent-backend: ## Validate authenticated agent-to-backend bridge
 smoke-e2e-flows: ## Run E2E smoke tests for critical agent flows (Task Lifecycle, Schema, Obsidian)
 	bash "$(PROJECT_ROOT)/scripts/smoke/e2e-flows.sh"
 
-state-export: ## Export a sanitized data snapshot for resuming on another machine
+state-export: ## Export a private data snapshot for resuming on another machine
 	bash "$(PROJECT_ROOT)/scripts/dev/export-state.sh" "$(ARCHIVE)"
 
 state-import: ## Import a previously exported state snapshot into ./data
