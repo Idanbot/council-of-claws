@@ -13,10 +13,11 @@
           ? 'DEGRADED'
           : 'UNKNOWN';
 
+  $: queue = $systemState?.queue_summary;
   $: stats = [
     { label: 'Active Agents', value: $liveAgents.length, color: 'text-indigo-500' },
-    { label: 'Queue Depth', value: ($systemState?.queue_summary.pending_normal || 0) + ($systemState?.queue_summary.pending_critical || 0), color: 'text-amber-500' },
-    { label: 'Token Burn', value: `$${$systemState?.queue_summary.completed || 0}`, color: 'text-emerald-500' },
+    { label: 'Queue Depth', value: queue ? queue.pending_critical + queue.pending_high + queue.pending_normal + queue.pending_low : 0, color: 'text-amber-500' },
+    { label: 'Token Burn', value: `$${($systemState?.total_cost_usd ?? 0).toFixed(4)}`, color: 'text-emerald-500' },
     { label: 'Platform', value: platformLabel, color: platformLabel === 'NOMINAL' ? 'text-white' : platformLabel === 'UNKNOWN' ? 'text-slate-400' : 'text-rose-400' }
   ];
 

@@ -17,6 +17,7 @@
 
     if (skillsRes.data) skills = skillsRes.data;
     if (configRes.data) rawConfig = configRes.data.content;
+    error = configRes.error?.message ?? skillsRes.error?.message ?? '';
 
     loading = false;
   }
@@ -38,9 +39,17 @@
 
   async function handleReload() {
     message = 'Reloading config...';
-    await reloadAdminConfig();
+    loading = true;
+    error = '';
+    const result = await reloadAdminConfig();
+    if (result.error) {
+      loading = false;
+      message = '';
+      error = result.error.message;
+      return;
+    }
     await loadData();
-    message = 'Registry refreshed.';
+    message = error ? '' : 'Registry refreshed.';
     setTimeout(() => message = '', 3000);
   }
 
@@ -57,10 +66,10 @@
       </div>
     </div>
     <div class="flex gap-4">
-      <button on:click={handleReload} class="btn-secondary uppercase text-[10px] tracking-widest px-6 h-10">
+      <button on:click={handleReload} disabled={saving || loading} class="btn-secondary uppercase text-[10px] tracking-widest px-6 h-10">
         Reload Registry
       </button>
-      <button on:click={handleSave} class="btn-primary uppercase text-[10px] tracking-widest px-8 h-10" disabled={saving}>
+      <button on:click={handleSave} class="btn-primary uppercase text-[10px] tracking-widest px-8 h-10" disabled={saving || loading || !rawConfig.trim()}>
         {saving ? 'Saving...' : 'Save Config'}
       </button>
     </div>

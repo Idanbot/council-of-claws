@@ -178,3 +178,7 @@ tmp/
 .tmp/
 *.tmp
 *.swp
+
+# SvelteKit production bundle
+apps/dashboard/build/
+/restore-????????/

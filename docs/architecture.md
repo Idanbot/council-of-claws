@@ -40,11 +40,8 @@ The Council of Claws is a multi-agent orchestration platform designed for autono
 7. **Execution:** Worker agents (`senior-engineer`, `junior-engineer`, etc.) claim tasks and report progress.
 8. **Narrative:** Upon mission closure, the Backend generates a comprehensive summary in the Obsidian vault.
 
-## Access Surfaces
+## Access surfaces
 
-- Dashboard UI: `/`
-- Dashboard health: `/health`
-- Gateway redirect route from the dashboard app: `/gateway`
-- Raw tokenized OpenClaw UI: `/?token=<OPENCLAW_GATEWAY_TOKEN>`
+The dashboard exposes a public health check at `/health`. All other dashboard pages and proxy routes require the operator login. Development and production share the same HTTP and WebSocket proxy. The backend checks the operator bearer token for admin and WebSocket access, and checks agent credentials and scopes for agent operations.
 
-The dashboard redirect route constructs the raw gateway URL for the current hostname, so it remains the safest stable UI entry point when the stack is accessed through the optional Cloudflare tunnel.
+The authenticated `/gateway` link opens `PUBLIC_GATEWAY_URL` or the loopback gateway. OpenClaw handles its own token entry and device pairing. See [deployment](deployment.md#public-routes) for remote access.

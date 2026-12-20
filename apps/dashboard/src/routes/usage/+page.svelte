@@ -52,7 +52,7 @@
 
       <!-- By Model -->
       <div class="glass-card p-10 lg:col-span-2" in:fly={{ y: 20, delay: 100 }}>
-        <div class="text-[9px] font-black uppercase tracking-[0.3em] text-slate-500">Distribution by Provider</div>
+        <div class="text-[9px] font-black uppercase tracking-[0.3em] text-slate-500">Distribution by Model</div>
         <div class="mt-8 space-y-8">
           {#each modelUsage as model}
             <div class="space-y-3">
@@ -63,7 +63,7 @@
               <div class="h-1.5 w-full rounded-full bg-white/5 overflow-hidden">
                 <div
                   class="h-full bg-indigo-500 shadow-[0_0_10px_rgba(99,102,241,0.5)] transition-all duration-1000 ease-out"
-                  style="width: {(model.tokens / summary.total_tokens * 100)}%"
+                  style="width: {summary.total_tokens > 0 ? model.tokens / summary.total_tokens * 100 : 0}%"
                 ></div>
               </div>
             </div>
@@ -86,7 +86,6 @@
               <th class="py-4 px-10 tracking-widest">Autonomous Entity</th>
               <th class="py-4 px-6 tracking-widest">Throughput</th>
               <th class="py-4 px-6 tracking-widest">Cost (USD)</th>
-              <th class="py-4 px-10 text-right tracking-widest">Efficiency</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-white/5">
@@ -95,9 +94,6 @@
                 <td class="py-5 px-10 font-black text-white uppercase group-hover:text-indigo-400 transition-colors">{agent.agent_id}</td>
                 <td class="py-5 px-6 tabular-nums font-bold text-slate-400">{agent.tokens.toLocaleString()}</td>
                 <td class="py-5 px-6 tabular-nums font-mono text-slate-400 font-bold">${agent.cost_usd.toFixed(4)}</td>
-                <td class="py-5 px-10 text-right">
-                    <span class="status-pill status-pill-info">OPTIMAL</span>
-                </td>
               </tr>
             {/each}
           </tbody>

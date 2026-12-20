@@ -1,16 +1,16 @@
 FROM node:24-alpine AS build
-
 WORKDIR /app
-COPY package.json package-lock.json svelte.config.js vite.config.ts tsconfig.json tailwind.config.ts ./
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY svelte.config.js vite.config.ts tsconfig.json proxy.ts ./
 COPY src ./src
-RUN npm ci && npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM node:24-alpine
-
 WORKDIR /app
 COPY --from=build /app/build ./build
 COPY --from=build /app/node_modules ./node_modules
-COPY server.js ./
-
+COPY package.json server.js proxy.ts ./
+USER node
 EXPOSE 3000
-CMD ["sh", "-lc", "HOST=0.0.0.0 PORT=${DASHBOARD_PORT:-3000} node server.js"]
+CMD ["node", "server.js"]

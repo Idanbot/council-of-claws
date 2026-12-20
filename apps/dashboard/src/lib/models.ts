@@ -95,6 +95,8 @@ export interface Task {
     priority: string;
     status: string;
     owner_agent: string;
+    description: string | null;
+    created_by_agent: string | null;
     created_at: string;
     updated_at: string;
     blocked_reason?: string;
@@ -102,11 +104,6 @@ export interface Task {
 
 export interface SystemHealth {
     timestamp: number;
-    host?: {
-        cpu_percent: number;
-        memory_percent: number;
-        disk_percent: number;
-    };
     redis?: {
         status: string;
         message?: string;
@@ -122,11 +119,6 @@ export interface SystemHealth {
     frontend?: {
         status: string;
         message?: string;
-    };
-    containers?: {
-        running: number;
-        stopped: number;
-        unhealthy: number;
     };
 }
 
@@ -191,6 +183,7 @@ export interface CouncilRun {
 }
 
 export interface Overview {
+    total_cost_usd: number;
     system_health: SystemHealth;
     active_agents: Agent[];
     configured_agents: ConfiguredAgent[];
@@ -221,7 +214,6 @@ export interface ProviderAnalytics {
     avg_latency_ms: number;
     total_cost_usd: number;
     total_tokens: number;
-    success_rate: number;
 }
 
 export interface UsageDataPoint {

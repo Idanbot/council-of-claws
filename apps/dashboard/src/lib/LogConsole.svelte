@@ -1,49 +1,26 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { tick } from 'svelte';
   import { fade } from 'svelte/transition';
-  import { createWebSocket } from './api';
+  import { logEntries } from './stores';
 
   export let agentId: string | null = null;
   export let maxLines = 100;
 
-  interface LogEntry {
-    agent_id: string;
-    level: string;
-    message: string;
-    target?: string;
-    timestamp: string;
-  }
-
-  let logs: LogEntry[] = [];
-  let socket: WebSocket;
   let scrollContainer: HTMLDivElement;
   let autoScroll = true;
   let filter = '';
 
-  $: filteredLogs = logs.filter(log => {
+  $: filteredLogs = $logEntries.filter(log => {
     if (agentId && log.agent_id !== agentId) return false;
     if (filter && !log.message.toLowerCase().includes(filter.toLowerCase())) return false;
     return true;
-  });
+  }).slice(-maxLines);
 
-  function handleMessage(data: any) {
-    if (data.event_type === 'log') {
-      logs = [...logs, data].slice(-maxLines);
-      if (autoScroll && scrollContainer) {
-        setTimeout(() => {
-          scrollContainer.scrollTop = scrollContainer.scrollHeight;
-        }, 10);
-      }
-    }
+  $: if (autoScroll && scrollContainer && filteredLogs.length) {
+    tick().then(() => {
+      if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    });
   }
-
-  onMount(() => {
-    socket = createWebSocket(handleMessage);
-  });
-
-  onDestroy(() => {
-    if (socket) socket.close();
-  });
 
   const levelColors: Record<string, string> = {
     trace: 'text-slate-500',
@@ -68,7 +45,7 @@
         class="bg-white/5 border border-white/10 rounded px-3 py-1 text-[10px] text-slate-300 focus:outline-none focus:border-indigo-500/50 w-48"
       />
       <button
-        on:click={() => logs = []}
+        on:click={() => logEntries.set([])}
         class="text-[9px] font-bold text-slate-500 hover:text-slate-300 uppercase tracking-tighter"
       >
         Clear

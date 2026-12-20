@@ -21,6 +21,8 @@
   }
 
   onMount(fetchAnalytics);
+  $: windowPoints = summary?.hourly_usage.slice(-24) ?? [];
+  $: maxTokens = Math.max(1, ...windowPoints.map(point => point.tokens));
 </script>
 
 <div class="space-y-10">
@@ -63,16 +65,15 @@
           Historical Volume
         </div>
         <div class="glass-card p-8 min-h-[300px] flex items-center justify-center border-white/5">
-          {#if summary.hourly_usage.length === 0}
+          {#if windowPoints.length === 0}
             <p class="text-slate-500 italic text-sm">No historical usage data recorded in the last 24 hours.</p>
           {:else}
-            <!-- Chart visualization would go here, using ProviderPerformance component for now -->
             <div class="w-full space-y-4">
               <div class="flex justify-between items-end h-32 gap-1 px-4">
-                {#each summary.hourly_usage.slice(-24) as point}
+                {#each windowPoints as point}
                   <div
                     class="bg-indigo-500/40 hover:bg-indigo-400/60 transition-all rounded-t-sm flex-1 group relative"
-                    style="height: {Math.max(10, (point.tokens / Math.max(...summary.hourly_usage.map(p => p.tokens))) * 100)}%"
+                    style="height: {point.tokens / maxTokens * 100}%"
                   >
                     <div class="absolute -top-10 left-1/2 -translate-x-1/2 bg-slate-900 border border-white/10 rounded px-2 py-1 text-[8px] text-white opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap z-10">
                       {point.tokens} tokens
@@ -81,7 +82,7 @@
                 {/each}
               </div>
               <div class="flex justify-between text-[7px] font-black text-slate-600 uppercase tracking-widest px-4">
-                <span>{new Date(summary.hourly_usage[0].timestamp).getHours()}:00</span>
+                <span>{new Date(windowPoints[0].timestamp).getHours()}:00</span>
                 <span>Timeline (24h)</span>
                 <span>Now</span>
               </div>

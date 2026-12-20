@@ -39,17 +39,21 @@ async function apiCall<T>(
             ...options,
         });
 
+        const body = await response.text();
         if (!response.ok) {
+            let message = `HTTP ${response.status}: ${response.statusText}`;
+            if (response.headers.get('content-type')?.includes('application/json') && body) {
+                message = JSON.parse(body).message || message;
+            }
             return {
                 error: {
-                    message: `HTTP ${response.status}: ${response.statusText}`,
+                    message,
                     status: response.status,
                 },
             };
         }
 
-        const data = await response.json();
-        return { data };
+        return body.trim() ? { data: JSON.parse(body) as T } : {};
     } catch (err) {
         return {
             error: {
@@ -114,11 +118,11 @@ export async function getUsageSummary() {
 }
 
 export async function getUsageAgents() {
-    return apiCall<Array<{ id: string; agent_id: string; model_name: string; total_tokens: number; estimated_cost_usd: number; created_at: string }>>('/usage/agents');
+    return apiCall<UsageSummary['by_agent']>('/usage/agents');
 }
 
 export async function getUsageModels() {
-    return apiCall<Array<{ id: string; agent_id: string; model_name: string; total_tokens: number; estimated_cost_usd: number; created_at: string }>>('/usage/models');
+    return apiCall<UsageSummary['by_model']>('/usage/models');
 }
 
 // Events endpoints
@@ -166,39 +170,4 @@ export async function updateAdminConfig(content: string) {
 
 export async function reloadAdminConfig() {
     return apiCall<void>('/admin/config/reload', { method: 'POST' });
-}
-
-// WebSocket connection
-export function createWebSocket(
-    onMessage: (data: unknown) => void,
-    onConnectionChange?: (connected: boolean) => void
-): WebSocket {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    console.log(`[WS] Connecting to ${wsUrl}`);
-    const ws = new WebSocket(wsUrl);
-
-    ws.onopen = () => {
-        console.log('[WS] Connection established');
-        onConnectionChange?.(true);
-    };
-
-    ws.onmessage = (event) => {
-        try {
-            const data = JSON.parse(event.data);
-            onMessage(data);
-        } catch (err) {
-            console.error('Failed to parse WebSocket message:', err);
-        }
-    };
-
-    ws.onerror = (error) => {
-        console.error('WebSocket error:', error);
-    };
-
-    ws.onclose = () => {
-        onConnectionChange?.(false);
-    };
-
-    return ws;
 }
